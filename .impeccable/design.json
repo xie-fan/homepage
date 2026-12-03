@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 2,
+  "title": "Design System: 收藏",
+  "extensions": {
+    "shadows": [
+      {"name":"floating-light","value":"0 16px 48px rgb(22 34 52 / 12%)","purpose":"浅色弹层、对话框与拖动预览"},
+      {"name":"floating-dark","value":"0 16px 48px rgb(0 0 0 / 30%)","purpose":"深色弹层、对话框与拖动预览"}
+    ],
+    "motion": [{"name":"control-state","value":".16s ease-out","purpose":"按钮状态切换；减少动态效果设置下禁用"}],
+    "breakpoints": [{"name":"compact","value":"1000px"},{"name":"mobile","value":"700px"}]
+  },
+  "components": [
+    {"name":"主要按钮","kind":"button","refersTo":"button-primary","description":"添加与保存操作","html":"<button class=\"ds-primary\">添加书签</button>","css":".ds-primary{font:inherit;background:var(--accent,#285fde);color:#fff;border:1px solid var(--accent,#285fde);border-radius:8px;padding:10px 15px;cursor:pointer;transition:background .16s ease-out}.ds-primary:hover{background:color-mix(in srgb,var(--accent,#285fde) 85%,#101828)}.ds-primary:focus-visible{outline:3px solid var(--accent,#285fde);outline-offset:3px}.ds-primary:active{transform:translateY(1px)}"},
+    {"name":"次要按钮","kind":"button","description":"取消等辅助动作","html":"<button class=\"ds-secondary\">取消</button>","css":".ds-secondary{font:inherit;background:var(--surface,#fff);color:var(--ink,#202630);border:1px solid var(--line,#dce1e8);padding:10px 15px;border-radius:8px;cursor:pointer}.ds-secondary:hover{background:var(--hover,#edf0f5)}.ds-secondary:focus-visible{outline:3px solid var(--accent,#285fde);outline-offset:3px}"},
+    {"name":"输入框","kind":"input","description":"网址与名称编辑","html":"<label>网址<input class=\"ds-input\" placeholder=\"https://example.com\" /></label>","css":".ds-input{display:block;font:inherit;background:var(--surface,#fff);color:var(--ink,#202630);border:1px solid var(--line,#dce1e8);border-radius:8px;padding:12px 13px;margin-top:8px;caret-color:var(--accent,#285fde)}.ds-input::placeholder{color:var(--muted,#606b7a)}.ds-input:focus-visible{outline:3px solid var(--accent,#285fde);outline-offset:3px}"},
+    {"name":"标签","kind":"chip","description":"可多选的筛选标签","html":"<button class=\"ds-chip\" aria-pressed=\"true\">开发</button>","css":".ds-chip{font:13px inherit;border:1px solid var(--line,#dce1e8);border-radius:8px;padding:7px 11px;background:var(--bg,#f7f8fa);color:var(--ink,#202630);cursor:pointer}.ds-chip[aria-pressed=true]{background:var(--accent,#285fde);border-color:var(--accent,#285fde);color:#fff}.ds-chip:hover{filter:brightness(.96)}.ds-chip:focus-visible{outline:3px solid var(--accent,#285fde);outline-offset:3px}"},
+    {"name":"分页圆点","kind":"nav","description":"无名称自动分页","html":"<nav aria-label=\"收藏分页\"><button class=\"ds-dot\" aria-label=\"第1页\" aria-current=\"page\"></button><button class=\"ds-dot\" aria-label=\"第2页\"></button></nav>","css":".ds-dot{display:inline-flex;align-items:center;justify-content:center;width:28px;height:40px;border:0;background:transparent;cursor:pointer}.ds-dot:after{content:'';width:7px;height:7px;border-radius:50%;background:var(--muted,#606b7a)}.ds-dot[aria-current=page]:after,.ds-dot:hover:after{background:var(--accent,#285fde)}.ds-dot:focus-visible{outline:3px solid var(--accent,#285fde);outline-offset:3px}"}
+  ],
+  "narrative": {
+    "overview":"简洁桌面式工具，以打开网址、快速找到收藏为中心。图标与短标题是主内容，不引入壁纸、分类侧栏、营销标题或信息卡片。",
+    "dos":["所有图标按钮提供可访问名称，保留清晰的键盘焦点。"],
+    "donts":["不把行数设置解释为拉伸间距，不添加手动建页按钮。","不使用低对比度边框色作为唯一的分页指示。"]
+  }
+}

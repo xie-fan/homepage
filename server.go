@@ -1,0 +1,612 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+	_ "modernc.org/sqlite"
+)
+
+type Bookmark struct {
+	ID    string   `json:"id"`
+	URL   string   `json:"url"`
+	Title string   `json:"title"`
+	Icon  string   `json:"icon"`
+	Tags  []string `json:"tags"`
+}
+type Grid struct {
+	Columns int `json:"columns"`
+	Rows    int `json:"rows"`
+}
+type Settings struct {
+	Desktop Grid `json:"desktop"`
+	Mobile  Grid `json:"mobile"`
+}
+type Library struct {
+	Version   int64      `json:"version"`
+	Bookmarks []Bookmark `json:"bookmarks"`
+	Settings  Settings   `json:"settings"`
+}
+type User struct {
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
+	Admin    bool   `json:"admin"`
+}
+type attempt struct {
+	Count int
+	Until time.Time
+}
+
+const (
+	sessionTTL         = 30 * 24 * time.Hour
+	sessionRenewWindow = 29 * 24 * time.Hour
+)
+
+type App struct {
+	db             *sql.DB
+	secure         bool
+	origin         string
+	trustedProxies []netip.Prefix
+	mu             sync.Mutex
+	attempts       map[string]attempt
+	metadataSlots  chan struct{}
+	dummyHash      []byte
+}
+
+func defaultTrustedProxies() []netip.Prefix {
+	return []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.1/8"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("fc00::/7"),
+	}
+}
+
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultTrustedProxies(), nil
+	}
+	if strings.EqualFold(trimmed, "none") || strings.EqualFold(trimmed, "off") {
+		return nil, nil
+	}
+	var prefixes []netip.Prefix
+	for part := range strings.SplitSeq(trimmed, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		if strings.Contains(item, "/") {
+			p, err := netip.ParsePrefix(item)
+			if err != nil {
+				return nil, fmt.Errorf("无效的 TRUSTED_PROXIES 网段 %q: %w", item, err)
+			}
+			prefixes = append(prefixes, p.Masked())
+		} else {
+			addr, err := netip.ParseAddr(item)
+			if err != nil {
+				return nil, fmt.Errorf("无效的 TRUSTED_PROXIES 地址 %q: %w", item, err)
+			}
+			addr = addr.Unmap()
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return prefixes, nil
+}
+
+func (a *App) isTrustedProxy(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, prefix := range a.trustedProxies {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRemoteAddr(remoteAddr string) (netip.Addr, string) {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	host = strings.TrimSpace(host)
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, host
+	}
+	addr = addr.Unmap()
+	return addr, addr.String()
+}
+
+func (a *App) clientIP(r *http.Request) string {
+	remote, fallback := parseRemoteAddr(r.RemoteAddr)
+	if !remote.IsValid() || !a.isTrustedProxy(remote) {
+		return fallback
+	}
+	var forwarded []string
+	for _, header := range r.Header.Values("X-Forwarded-For") {
+		for part := range strings.SplitSeq(header, ",") {
+			if item := strings.TrimSpace(part); item != "" {
+				forwarded = append(forwarded, item)
+			}
+		}
+	}
+	for i := len(forwarded) - 1; i >= 0; i-- {
+		addr, err := netip.ParseAddr(forwarded[i])
+		if err != nil {
+			return fallback
+		}
+		addr = addr.Unmap()
+		if !a.isTrustedProxy(addr) {
+			return addr.String()
+		}
+	}
+	if len(forwarded) == 0 {
+		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+			if addr, err := netip.ParseAddr(realIP); err == nil {
+				return addr.Unmap().String()
+			}
+		}
+	}
+	return fallback
+}
+
+func initialLibrary() Library {
+	return Library{Bookmarks: []Bookmark{}, Settings: Settings{Desktop: Grid{8, 4}, Mobile: Grid{4, 5}}}
+}
+func openDB(path string) (*sql.DB, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+	CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password BLOB NOT NULL, admin INTEGER NOT NULL DEFAULT 0, library TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0);
+	CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);`)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,32}$`)
+
+func credentialsOK(username, password string) bool {
+	return usernamePattern.MatchString(username) && len(password) >= 10 && len(password) <= 72
+}
+func (a *App) createUser(username, password string, admin bool) error {
+	if !credentialsOK(username, password) {
+		return errors.New("用户名需为 3–32 位字母、数字、点、下划线或横线，密码需为 10–72 字节")
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(initialLibrary())
+	if err != nil {
+		return err
+	}
+	_, err = a.db.Exec("INSERT INTO users(username,password,admin,library) VALUES(?,?,?,?)", username, hash, admin, string(data))
+	return err
+}
+func tokenHash(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(h[:])
+}
+func send(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+func fail(w http.ResponseWriter, status int, message string) {
+	send(w, status, map[string]string{"error": message})
+}
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		fail(w, 400, "请求内容无效或过大")
+		return false
+	}
+	if err := d.Decode(new(any)); !errors.Is(err, io.EOF) {
+		fail(w, 400, "请求只能包含一个 JSON 对象")
+		return false
+	}
+	return true
+}
+func (a *App) setSessionCookie(w http.ResponseWriter, token string, expires time.Time) {
+	maxAge := max(int(time.Until(expires).Seconds()), 1)
+	http.SetCookie(w, &http.Cookie{Name: "session", Value: token, Path: "/", HttpOnly: true, Secure: a.secure, SameSite: http.SameSiteStrictMode, MaxAge: maxAge, Expires: expires})
+}
+func (a *App) sessionUser(r *http.Request) (User, string, time.Time, error) {
+	var u User
+	c, err := r.Cookie("session")
+	if err != nil {
+		return u, "", time.Time{}, err
+	}
+	var expiresUnix int64
+	err = a.db.QueryRowContext(r.Context(), `SELECT u.id,u.username,u.admin,s.expires FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?`, tokenHash(c.Value), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.Admin, &expiresUnix)
+	return u, c.Value, time.Unix(expiresUnix, 0), err
+}
+func (a *App) auth(next func(http.ResponseWriter, *http.Request, User)) http.HandlerFunc {
+	return a.authSession(true, next)
+}
+func (a *App) authSession(renew bool, next func(http.ResponseWriter, *http.Request, User)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		u, token, expires, err := a.sessionUser(r)
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, http.ErrNoCookie) {
+			fail(w, 401, "请先登录")
+			return
+		}
+		if err != nil {
+			log.Print(err)
+			fail(w, 500, "暂时无法读取账号")
+			return
+		}
+		if renew && time.Until(expires) < sessionRenewWindow {
+			nextExpires := time.Now().Add(sessionTTL)
+			if _, err := a.db.ExecContext(r.Context(), "UPDATE sessions SET expires=? WHERE token=?", nextExpires.Unix(), tokenHash(token)); err != nil {
+				log.Print(err)
+			} else {
+				a.setSessionCookie(w, token, nextExpires)
+			}
+		}
+		next(w, r, u)
+	}
+}
+func (a *App) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.db.PingContext(r.Context()); err != nil {
+			fail(w, 503, "数据库不可用")
+			return
+		}
+		send(w, 200, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("POST /api/login", a.login)
+	mux.HandleFunc("POST /api/logout", a.authSession(false, func(w http.ResponseWriter, r *http.Request, u User) {
+		c, _ := r.Cookie("session")
+		if _, err := a.db.ExecContext(r.Context(), "DELETE FROM sessions WHERE token=?", tokenHash(c.Value)); err != nil {
+			fail(w, 500, "退出失败，请重试")
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: a.secure, SameSite: http.SameSiteStrictMode})
+		send(w, 200, map[string]bool{"ok": true})
+	}))
+	mux.HandleFunc("GET /api/me", a.auth(func(w http.ResponseWriter, r *http.Request, u User) { send(w, 200, u) }))
+	mux.HandleFunc("GET /api/library", a.auth(a.getLibrary))
+	mux.HandleFunc("PUT /api/library", a.auth(a.putLibrary))
+	mux.HandleFunc("POST /api/metadata", a.auth(a.metadata))
+	mux.HandleFunc("POST /api/users", a.auth(func(w http.ResponseWriter, r *http.Request, u User) {
+		if !u.Admin {
+			fail(w, 403, "仅管理员可以创建账号")
+			return
+		}
+		var in struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		if !credentialsOK(in.Username, in.Password) {
+			fail(w, 400, "用户名需为 3–32 位英文、数字、点、横线或下划线，密码需为 10–72 字节")
+			return
+		}
+		if err := a.createUser(in.Username, in.Password, false); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE") {
+				fail(w, 409, "用户名已存在")
+			} else {
+				log.Print(err)
+				fail(w, 500, "创建失败，请重试")
+			}
+			return
+		}
+		send(w, 201, map[string]bool{"ok": true})
+	}))
+	mux.HandleFunc("POST /api/password", a.authSession(false, func(w http.ResponseWriter, r *http.Request, u User) {
+		var in struct {
+			Current  string `json:"current"`
+			Password string `json:"password"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		if !a.allow("password:"+fmt.Sprint(u.ID), 10) {
+			fail(w, 429, "尝试过多，请 15 分钟后重试")
+			return
+		}
+		var old []byte
+		if err := a.db.QueryRowContext(r.Context(), "SELECT password FROM users WHERE id=?", u.ID).Scan(&old); err != nil {
+			fail(w, 500, "暂时无法读取账号")
+			return
+		}
+		if bcrypt.CompareHashAndPassword(old, []byte(in.Current)) != nil {
+			fail(w, 400, "当前密码不正确")
+			return
+		}
+		if !credentialsOK(u.Username, in.Password) {
+			fail(w, 400, "新密码需为 10–72 字节")
+			return
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(in.Password), bcrypt.DefaultCost)
+		if err != nil {
+			fail(w, 500, "更新密码失败")
+			return
+		}
+		tx, err := a.db.BeginTx(r.Context(), nil)
+		if err != nil {
+			fail(w, 500, "更新失败")
+			return
+		}
+		defer tx.Rollback()
+		if _, err = tx.Exec("UPDATE users SET password=? WHERE id=?", hash, u.ID); err == nil {
+			_, err = tx.Exec("DELETE FROM sessions WHERE user_id=?", u.ID)
+		}
+		if err != nil {
+			fail(w, 500, "更新失败，原密码保持不变")
+			return
+		}
+		if err = tx.Commit(); err != nil {
+			fail(w, 500, "更新失败，请重新登录确认")
+			return
+		}
+		send(w, 200, map[string]bool{"ok": true})
+	}))
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { fail(w, 404, "接口不存在") })
+	mux.Handle("/", http.FileServer(http.Dir("dist")))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		if r.Method != "GET" && r.Method != "HEAD" {
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			expected := scheme + "://" + r.Host
+			if a.origin != "" {
+				expected = a.origin
+			}
+			if r.Header.Get("Origin") != expected || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+				fail(w, 403, "请求来源不匹配，请从配置的站点地址访问")
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+func (a *App) allow(key string, limit int) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	for k, v := range a.attempts {
+		if now.After(v.Until) {
+			delete(a.attempts, k)
+		}
+	}
+	v := a.attempts[key]
+	if v.Count == 0 {
+		v.Until = now.Add(15 * time.Minute)
+	}
+	if v.Count >= limit {
+		return false
+	}
+	if len(a.attempts) >= 10000 && v.Count == 0 {
+		return false
+	}
+	v.Count++
+	a.attempts[key] = v
+	return true
+}
+func (a *App) login(w http.ResponseWriter, r *http.Request) {
+	ip := a.clientIP(r)
+	if !a.allow("login:"+ip, 30) {
+		log.Printf("login rate limited: ip=%s", ip)
+		fail(w, 429, "登录尝试过多，请 15 分钟后重试")
+		return
+	}
+	var in struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	var u User
+	var hash []byte
+	err := a.db.QueryRowContext(r.Context(), "SELECT id,username,admin,password FROM users WHERE username=?", in.Username).Scan(&u.ID, &u.Username, &u.Admin, &hash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		log.Print(err)
+		fail(w, 500, "暂时无法登录")
+		return
+	}
+	if err != nil {
+		hash = a.dummyHash
+	}
+	if bcrypt.CompareHashAndPassword(hash, []byte(in.Password)) != nil || err != nil {
+		log.Printf("login failed: ip=%s username=%q", ip, in.Username)
+		fail(w, 401, "用户名或密码不正确")
+		return
+	}
+	token := rand.Text() + rand.Text()
+	expires := time.Now().Add(sessionTTL)
+	if _, err := a.db.ExecContext(r.Context(), "DELETE FROM sessions WHERE expires<=?", time.Now().Unix()); err != nil {
+		log.Print(err)
+	}
+	if _, err := a.db.ExecContext(r.Context(), "INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)", tokenHash(token), u.ID, expires.Unix()); err != nil {
+		fail(w, 500, "登录失败，请重试")
+		return
+	}
+	a.setSessionCookie(w, token, expires)
+	log.Printf("login succeeded: ip=%s username=%q", ip, u.Username)
+	send(w, 200, u)
+}
+func validURL(raw string) bool {
+	if len(raw) > 4096 || strings.TrimSpace(raw) != raw {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil
+}
+func validateLibrary(lib Library) error {
+	if lib.Version < 0 || len(lib.Bookmarks) > 5000 {
+		return errors.New("最多支持 5000 条书签")
+	}
+	if lib.Settings.Desktop.Columns < 2 || lib.Settings.Desktop.Columns > 12 || lib.Settings.Desktop.Rows < 1 || lib.Settings.Desktop.Rows > 8 {
+		return errors.New("电脑布局支持 2–12 列、1–8 行")
+	}
+	if lib.Settings.Mobile.Columns < 2 || lib.Settings.Mobile.Columns > 6 || lib.Settings.Mobile.Rows < 1 || lib.Settings.Mobile.Rows > 8 {
+		return errors.New("手机布局支持 2–6 列、1–8 行")
+	}
+	ids := map[string]bool{}
+	urls := map[string]bool{}
+	for _, b := range lib.Bookmarks {
+		if len(b.ID) < 8 || len(b.ID) > 80 || ids[b.ID] {
+			return errors.New("书签标识重复或无效")
+		}
+		ids[b.ID] = true
+		if !validURL(b.URL) || (b.Icon != "" && !validURL(b.Icon)) {
+			return errors.New("只接受不带账号密码的 HTTP/HTTPS 网址")
+		}
+		if urls[b.URL] {
+			return errors.New("这个完整网址已经收藏")
+		}
+		urls[b.URL] = true
+		if strings.TrimSpace(b.Title) == "" || len(b.Title) > 600 || len(b.Tags) > 30 {
+			return errors.New("标题不可为空或超过 600 字节，每条书签最多 30 个标签")
+		}
+		seen := map[string]bool{}
+		for _, tag := range b.Tags {
+			if strings.TrimSpace(tag) != tag || tag == "" || len(tag) > 80 || seen[tag] {
+				return errors.New("标签不可为空、重复或超过 80 字节")
+			}
+			seen[tag] = true
+		}
+	}
+	return nil
+}
+func (a *App) getLibrary(w http.ResponseWriter, r *http.Request, u User) {
+	var data string
+	var version int64
+	if err := a.db.QueryRowContext(r.Context(), "SELECT library,version FROM users WHERE id=?", u.ID).Scan(&data, &version); err != nil {
+		fail(w, 500, "读取收藏失败")
+		return
+	}
+	var lib Library
+	if err := json.Unmarshal([]byte(data), &lib); err != nil {
+		log.Print(err)
+		fail(w, 500, "收藏数据损坏，请联系管理员恢复备份")
+		return
+	}
+	lib.Version = version
+	send(w, 200, lib)
+}
+func (a *App) putLibrary(w http.ResponseWriter, r *http.Request, u User) {
+	var lib Library
+	if !decode(w, r, &lib) {
+		return
+	}
+	if err := validateLibrary(lib); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	// ponytail: one bounded JSON document per user; use row-level bookmark storage if collections exceed 5000 entries.
+	data, err := json.Marshal(lib)
+	if err != nil {
+		fail(w, 500, "保存失败")
+		return
+	}
+	res, err := a.db.ExecContext(r.Context(), "UPDATE users SET library=?,version=version+1 WHERE id=? AND version=?", string(data), u.ID, lib.Version)
+	if err != nil {
+		log.Print(err)
+		fail(w, 500, "保存失败，未覆盖原数据")
+		return
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		fail(w, 500, "无法确认保存结果，请刷新")
+		return
+	}
+	if n == 0 {
+		fail(w, 409, "收藏已在其他设备更新，请刷新后重试；当前修改尚未保存")
+		return
+	}
+	lib.Version++
+	send(w, 200, lib)
+}
+func main() {
+	path := cmp.Or(os.Getenv("DB_PATH"), "data/homepage.db")
+	db, err := openDB(path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	trustedProxies, err := parseTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	dummy, err := bcrypt.GenerateFromPassword([]byte(rand.Text()), bcrypt.DefaultCost)
+	if err != nil {
+		log.Fatal(err)
+	}
+	a := &App{db: db, secure: os.Getenv("COOKIE_SECURE") == "true", origin: strings.TrimRight(os.Getenv("APP_ORIGIN"), "/"), trustedProxies: trustedProxies, attempts: map[string]attempt{}, metadataSlots: make(chan struct{}, 4), dummyHash: dummy}
+	var count int
+	if err = db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		log.Fatal(err)
+	}
+	if count == 0 {
+		if err = a.createUser(os.Getenv("ADMIN_USERNAME"), os.Getenv("ADMIN_PASSWORD"), true); err != nil {
+			log.Fatalf("首次运行必须设置 ADMIN_USERNAME 和 ADMIN_PASSWORD: %v", err)
+		}
+		log.Print("Initial administrator created")
+	}
+	addr := cmp.Or(os.Getenv("LISTEN_ADDR"), "127.0.0.1:8080")
+	srv := &http.Server{Addr: addr, Handler: a.routes(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		log.Print("Shutting down...")
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+	log.Printf("Homepage listening on %s", addr)
+	if err = srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}

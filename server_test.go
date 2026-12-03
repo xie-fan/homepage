@@ -1,0 +1,276 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+func TestIsolationConflictValidationAndSecurity(t *testing.T) {
+	db, err := openDB(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dummy, _ := bcrypt.GenerateFromPassword([]byte("dummy-password"), bcrypt.MinCost)
+	a := &App{db: db, origin: "http://localhost", attempts: map[string]attempt{}, dummyHash: dummy, metadataSlots: make(chan struct{}, 4)}
+	if err = a.createUser("admin", "test-password-123", true); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.createUser("other", "test-password-456", false); err != nil {
+		t.Fatal(err)
+	}
+	handler := a.routes()
+	request := func(method, path string, body any, cookie *http.Cookie, origin string) *httptest.ResponseRecorder {
+		data, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, "http://localhost"+path, bytes.NewReader(data))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	login := func(name, password string) *http.Cookie {
+		t.Helper()
+		rec := request("POST", "/api/login", map[string]string{"username": name, "password": password}, nil, "http://localhost")
+		if rec.Code != 200 {
+			t.Fatalf("login: %d %s", rec.Code, rec.Body.String())
+		}
+		return rec.Result().Cookies()[0]
+	}
+	admin := login("admin", "test-password-123")
+	other := login("other", "test-password-456")
+	if !admin.HttpOnly || admin.SameSite != http.SameSiteStrictMode {
+		t.Fatal("unsafe session cookie")
+	}
+	if rec := request("GET", "/api/library", nil, nil, ""); rec.Code != 401 {
+		t.Fatal("anonymous read accepted")
+	}
+	lib := initialLibrary()
+	lib.Bookmarks = append(lib.Bookmarks, Bookmark{ID: "bookmark-one", URL: "https://example.com/a?x=1#one", Title: "Example", Tags: []string{"工具"}})
+	if rec := request("PUT", "/api/library", lib, admin, "https://evil.example"); rec.Code != 403 {
+		t.Fatal("CSRF accepted")
+	}
+	if rec := request("PUT", "/api/library", lib, admin, "http://localhost"); rec.Code != 200 {
+		t.Fatalf("save: %s", rec.Body.String())
+	}
+	if rec := request("PUT", "/api/library", lib, admin, "http://localhost"); rec.Code != 409 {
+		t.Fatal("stale update overwrote data")
+	}
+	var isolated Library
+	rec := request("GET", "/api/library", nil, other, "")
+	if err = json.Unmarshal(rec.Body.Bytes(), &isolated); err != nil {
+		t.Fatal(err)
+	}
+	if len(isolated.Bookmarks) != 0 {
+		t.Fatal("cross-user leak")
+	}
+	if rec := request("POST", "/api/users", map[string]string{"username": "third", "password": "test-password-789"}, other, "http://localhost"); rec.Code != 403 {
+		t.Fatal("non-admin created user")
+	}
+	if rec := request("POST", "/api/users", map[string]string{"username": "third", "password": "test-password-789"}, admin, "http://localhost"); rec.Code != 201 {
+		t.Fatalf("admin create: %s", rec.Body.String())
+	}
+	lib.Version = 1
+	lib.Bookmarks = append(lib.Bookmarks, Bookmark{ID: "bookmark-two", URL: lib.Bookmarks[0].URL, Title: "duplicate", Tags: []string{}})
+	if rec := request("PUT", "/api/library", lib, admin, "http://localhost"); rec.Code != 400 {
+		t.Fatal("duplicate accepted")
+	}
+	lib.Bookmarks[1].URL = "javascript:alert(1)"
+	if err = validateLibrary(lib); err == nil {
+		t.Fatal("unsafe URL accepted")
+	}
+	lib.Bookmarks[1].URL = "https://example.com/a?x=2#one"
+	if err = validateLibrary(lib); err != nil {
+		t.Fatal("query distinction lost", err)
+	}
+	lib.Settings.Mobile.Columns = 0
+	if err = validateLibrary(lib); err == nil {
+		t.Fatal("invalid grid accepted")
+	}
+	for _, ip := range []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "::ffff:127.0.0.1", "fc00::1", "100.64.0.1", "192.0.2.4", "64:ff9b::a00:1"} {
+		if publicIP(netip.MustParseAddr(ip)) {
+			t.Fatal("SSRF address allowed:", ip)
+		}
+	}
+	if !publicIP(netip.MustParseAddr("8.8.8.8")) {
+		t.Fatal("public IP blocked")
+	}
+	base, _ := url.Parse("https://example.com/docs/a")
+	title, icon := parseMetadata(strings.NewReader(`<html><head><title> A &amp; B </title><link rel="shortcut icon" href="../icon.png"></head></html>`), base)
+	if title != "A & B" || icon != "https://example.com/icon.png" {
+		t.Fatal(title, icon)
+	}
+	if rec := request("POST", "/api/logout", map[string]any{}, admin, "http://localhost"); rec.Code != 200 {
+		t.Fatal("logout failed")
+	}
+	if rec := request("GET", "/api/me", nil, admin, ""); rec.Code != 401 {
+		t.Fatal("revoked session accepted")
+	}
+}
+
+func TestTrustedProxyClientIPAndLoginRateLimit(t *testing.T) {
+	if prefixes, err := parseTrustedProxies(""); err != nil || len(prefixes) == 0 {
+		t.Fatalf("default trusted proxies failed: %v %v", prefixes, err)
+	}
+	if prefixes, err := parseTrustedProxies("none"); err != nil || len(prefixes) != 0 {
+		t.Fatalf("none trusted proxies failed: %v %v", prefixes, err)
+	}
+	if prefixes, err := parseTrustedProxies("127.0.0.1, 172.16.0.0/12"); err != nil || len(prefixes) != 2 {
+		t.Fatalf("custom trusted proxies failed: %v %v", prefixes, err)
+	}
+	if _, err := parseTrustedProxies("not-an-ip"); err == nil {
+		t.Fatal("invalid TRUSTED_PROXIES accepted")
+	}
+
+	db, err := openDB(filepath.Join(t.TempDir(), "proxy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dummy, _ := bcrypt.GenerateFromPassword([]byte("dummy-password"), bcrypt.MinCost)
+	a := &App{db: db, origin: "https://bookmarks.example.com", trustedProxies: defaultTrustedProxies(), attempts: map[string]attempt{}, dummyHash: dummy, metadataSlots: make(chan struct{}, 4)}
+	if err = a.createUser("owner", "owner-password-123", true); err != nil {
+		t.Fatal(err)
+	}
+
+	reqDirect := httptest.NewRequest("POST", "https://bookmarks.example.com/api/login", nil)
+	reqDirect.RemoteAddr = "203.0.113.9:54321"
+	reqDirect.Header.Set("X-Forwarded-For", "1.1.1.1")
+	if got := a.clientIP(reqDirect); got != "203.0.113.9" {
+		t.Fatalf("direct client spoofed XFF: got %s", got)
+	}
+
+	reqProxy := httptest.NewRequest("POST", "https://bookmarks.example.com/api/login", nil)
+	reqProxy.RemoteAddr = "172.18.0.1:54321"
+	reqProxy.Header.Set("X-Forwarded-For", "1.1.1.1, 203.0.113.9")
+	if got := a.clientIP(reqProxy); got != "203.0.113.9" {
+		t.Fatalf("proxied rightmost client IP mismatch: got %s", got)
+	}
+
+	reqRealIP := httptest.NewRequest("POST", "https://bookmarks.example.com/api/login", nil)
+	reqRealIP.RemoteAddr = "[::ffff:127.0.0.1]:54321"
+	reqRealIP.Header.Set("X-Real-IP", "198.51.100.7")
+	if got := a.clientIP(reqRealIP); got != "198.51.100.7" {
+		t.Fatalf("X-Real-IP fallback mismatch: got %s", got)
+	}
+
+	handler := a.routes()
+	postLogin := func(remoteAddr, xff, user, pass string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"username": user, "password": pass})
+		req := httptest.NewRequest("POST", "https://bookmarks.example.com/api/login", bytes.NewReader(body))
+		req.RemoteAddr = remoteAddr
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://bookmarks.example.com")
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for range 30 {
+		if rec := postLogin("172.18.0.1:40000", "9.9.9.9, 203.0.113.9", "owner", "wrong-password-123"); rec.Code != 401 {
+			t.Fatalf("expected 401 before limit, got %d", rec.Code)
+		}
+	}
+	if rec := postLogin("172.18.0.1:40001", "8.8.8.8, 203.0.113.9", "owner", "wrong-password-123"); rec.Code != 429 {
+		t.Fatalf("expected attacker IP to be rate limited with 429, got %d", rec.Code)
+	}
+	if rec := postLogin("172.18.0.1:40002", "198.51.100.7", "owner", "owner-password-123"); rec.Code != 200 {
+		t.Fatalf("owner IP behind same proxy should not be blocked, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSlidingSessionRenewal(t *testing.T) {
+	db, err := openDB(filepath.Join(t.TempDir(), "session.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dummy, _ := bcrypt.GenerateFromPassword([]byte("dummy-password"), bcrypt.MinCost)
+	a := &App{db: db, origin: "http://localhost", trustedProxies: defaultTrustedProxies(), attempts: map[string]attempt{}, dummyHash: dummy, metadataSlots: make(chan struct{}, 4)}
+	if err = a.createUser("owner", "owner-password-123", true); err != nil {
+		t.Fatal(err)
+	}
+	handler := a.routes()
+
+	body, _ := json.Marshal(map[string]string{"username": "owner", "password": "owner-password-123"})
+	loginReq := httptest.NewRequest("POST", "http://localhost/api/login", bytes.NewReader(body))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("Origin", "http://localhost")
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != 200 {
+		t.Fatalf("login failed: %d", loginRec.Code)
+	}
+	sessionCookie := loginRec.Result().Cookies()[0]
+	if sessionCookie.MaxAge < int((29 * 24 * time.Hour).Seconds()) {
+		t.Fatalf("expected ~30d cookie MaxAge, got %d", sessionCookie.MaxAge)
+	}
+
+	meFresh := httptest.NewRequest("GET", "http://localhost/api/me", nil)
+	meFresh.AddCookie(sessionCookie)
+	meFreshRec := httptest.NewRecorder()
+	handler.ServeHTTP(meFreshRec, meFresh)
+	if meFreshRec.Code != 200 {
+		t.Fatalf("fresh /api/me failed: %d", meFreshRec.Code)
+	}
+	if len(meFreshRec.Result().Cookies()) != 0 {
+		t.Fatal("fresh session should not emit redundant Set-Cookie")
+	}
+
+	staleExp := time.Now().Add(28 * 24 * time.Hour).Unix()
+	if _, err := db.Exec("UPDATE sessions SET expires=? WHERE token=?", staleExp, tokenHash(sessionCookie.Value)); err != nil {
+		t.Fatal(err)
+	}
+
+	meRenew := httptest.NewRequest("GET", "http://localhost/api/me", nil)
+	meRenew.AddCookie(sessionCookie)
+	meRenewRec := httptest.NewRecorder()
+	handler.ServeHTTP(meRenewRec, meRenew)
+	if meRenewRec.Code != 200 {
+		t.Fatalf("renew /api/me failed: %d", meRenewRec.Code)
+	}
+	renewedCookies := meRenewRec.Result().Cookies()
+	if len(renewedCookies) != 1 || renewedCookies[0].MaxAge < int((29*24*time.Hour).Seconds()) {
+		t.Fatalf("expected renewed ~30d Set-Cookie, got %+v", renewedCookies)
+	}
+	var dbExp int64
+	if err := db.QueryRow("SELECT expires FROM sessions WHERE token=?", tokenHash(sessionCookie.Value)).Scan(&dbExp); err != nil {
+		t.Fatal(err)
+	}
+	if dbExp <= staleExp {
+		t.Fatalf("expected DB session expiry to slide forward: old=%d new=%d", staleExp, dbExp)
+	}
+
+	if _, err := db.Exec("UPDATE sessions SET expires=? WHERE token=?", staleExp, tokenHash(sessionCookie.Value)); err != nil {
+		t.Fatal(err)
+	}
+	logoutReq := httptest.NewRequest("POST", "http://localhost/api/logout", bytes.NewReader([]byte(`{}`)))
+	logoutReq.Header.Set("Content-Type", "application/json")
+	logoutReq.Header.Set("Origin", "http://localhost")
+	logoutReq.AddCookie(sessionCookie)
+	logoutRec := httptest.NewRecorder()
+	handler.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != 200 {
+		t.Fatalf("logout failed: %d", logoutRec.Code)
+	}
+	logoutCookies := logoutRec.Result().Cookies()
+	if len(logoutCookies) != 1 || logoutCookies[0].MaxAge >= 0 {
+		t.Fatalf("logout should only emit a single deletion cookie, got %+v", logoutCookies)
+	}
+}

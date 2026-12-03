@@ -1,0 +1,11 @@
+node_modules
+dist
+data
+.env
+.git
+.impeccable
+generated
+*.exe
+*.tsbuildinfo
+test-results
+playwright-report

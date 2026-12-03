@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+.env
+*.exe
+*.tsbuildinfo
+.impeccable/review/
+.impeccable/*.log
+.impeccable/config.local.json
+test-results/
+playwright-report/
