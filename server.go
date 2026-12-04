@@ -64,6 +64,7 @@ type LayoutNode struct {
 	ID        string       `json:"id"`
 	Title     string       `json:"title,omitempty"`
 	Columns   int          `json:"columns,omitzero"`
+	Rows      int          `json:"rows,omitzero"`
 	Direction string       `json:"direction,omitempty"`
 	Sizes     []float64    `json:"sizes,omitempty"`
 	Children  []LayoutNode `json:"children,omitempty"`
@@ -584,6 +585,9 @@ func validateLayoutNode(node LayoutNode, depth int, nodeIDs, regionIDs map[strin
 		if node.Columns != 0 && (node.Columns < 2 || node.Columns > 12) {
 			return errors.New("区域列数支持自动或 2–12 列")
 		}
+		if node.Rows != 0 && (node.Rows < 1 || node.Rows > 12) {
+			return errors.New("区域行数支持自动或 1–12 行")
+		}
 		if node.Direction != "" || len(node.Sizes) != 0 || len(node.Children) != 0 {
 			return errors.New("区域节点配置无效")
 		}
@@ -596,7 +600,7 @@ func validateLayoutNode(node LayoutNode, depth int, nodeIDs, regionIDs map[strin
 		if node.Direction != "horizontal" && node.Direction != "vertical" {
 			return errors.New("布局分割方向无效")
 		}
-		if node.Title != "" || node.Columns != 0 {
+		if node.Title != "" || node.Columns != 0 || node.Rows != 0 {
 			return errors.New("分割节点不能包含区域属性")
 		}
 		if len(node.Children) < 2 || len(node.Children) > maxLayoutRegions || len(node.Sizes) != len(node.Children) {

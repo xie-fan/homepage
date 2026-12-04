@@ -360,6 +360,104 @@ try {
   assert.equal((await page.locator('.region-pane').nth(1).locator('.bookmark-title').first().innerText()).trim(), movedTitle);
   console.log('PASS cross-region drag into empty pane persisted');
 
+  // 4-column spacer layout (mirrors user's real screenshot on 1440x760 laptop viewport):
+  // frameless borderless panes, blank empty panes, zero visible scrollbars, 4x5 exact fit,
+  // 1:1 geometry parity between normal & layout edit mode, and no clipped buttons in narrow panes.
+  await page.setViewportSize({ width: 1440, height: 760 });
+  const spacerLayout = {
+    type: 'split',
+    id: 'four-col',
+    direction: 'horizontal',
+    sizes: [12, 38, 38, 12],
+    children: [
+      { type: 'pane', id: 'pad-left' },
+      { type: 'pane', id: 'mid-left', columns: 4, rows: 5 },
+      { type: 'pane', id: 'mid-right' },
+      { type: 'pane', id: 'pad-right' },
+    ],
+  };
+  await seedBookmarks(19, spacerLayout, () => 'mid-left');
+  const paneChecks = await page.evaluate(() => {
+    const panes = [...document.querySelectorAll('.region-pane')];
+    return panes.map(p => {
+      const s = getComputedStyle(p);
+      const scroller = p.querySelector('.region-scroll');
+      const ss = getComputedStyle(scroller);
+      const pr = p.getBoundingClientRect();
+      const sr = scroller.getBoundingClientRect();
+      return {
+        id: p.dataset.regionId,
+        border: s.borderTopWidth,
+        bg: s.backgroundColor,
+        text: p.innerText.trim(),
+        scrollbarWidth: ss.scrollbarWidth,
+        overflowY: scroller.scrollHeight - scroller.clientHeight,
+        paneRect: { x: pr.x, y: pr.y, width: pr.width, height: pr.height },
+        scrollRect: { x: sr.x, y: sr.y, width: sr.width, height: sr.height },
+      };
+    });
+  });
+  assert.equal(await page.locator('.region-quick-add').count(), 0, 'no floating + on untitled panes');
+  for (const pc of paneChecks) {
+    assert.equal(pc.border, '0px', `${pc.id} must be borderless`);
+    assert.equal(pc.bg, 'rgba(0, 0, 0, 0)', `${pc.id} must have transparent background`);
+    assert.equal(pc.scrollbarWidth, 'none', `${pc.id} must hide scrollbars`);
+    if (pc.id !== 'mid-left') {
+      assert.equal(pc.text, '', `empty pane ${pc.id} must show no placeholder text or add button`);
+    } else {
+      assert.ok(pc.overflowY <= 1, `4x5 grid with 19 bookmarks should fit cleanly without overflow, got ${pc.overflowY}`);
+    }
+  }
+  await page.mouse.move(10, 10);
+  await page.screenshot({ path: '.impeccable/review/four-col-view.png' });
+
+  // Enter layout edit mode and verify 1:1 geometry parity (<= 1px drift) + unclipped narrow toolbar buttons.
+  await menuTrigger.click();
+  await page.getByRole('button', { name: '编辑界面', exact: true }).click();
+  await page.locator('.layout-editor-bar').waitFor();
+  await page.waitForTimeout(200);
+  const editRects = await page.evaluate(() =>
+    [...document.querySelectorAll('.region-pane')].map(p => {
+      const pr = p.getBoundingClientRect();
+      const sr = p.querySelector('.region-scroll').getBoundingClientRect();
+      const buttons = [...p.querySelectorAll('.pane-edit-toolbar button')].map(b => {
+        const br = b.getBoundingClientRect();
+        return { label: b.getAttribute('aria-label'), left: br.left, right: br.right };
+      });
+      return {
+        id: p.dataset.regionId,
+        paneRect: { x: pr.x, y: pr.y, width: pr.width, height: pr.height },
+        scrollRect: { x: sr.x, y: sr.y, width: sr.width, height: sr.height },
+        buttons,
+      };
+    }),
+  );
+  for (let i = 0; i < paneChecks.length; i++) {
+    const a = paneChecks[i];
+    const b = editRects[i];
+    for (const k of ['x', 'y', 'width', 'height']) {
+      assert.ok(Math.abs(a.paneRect[k] - b.paneRect[k]) <= 1, `${a.id} pane.${k}: view=${a.paneRect[k]} edit=${b.paneRect[k]}`);
+      assert.ok(Math.abs(a.scrollRect[k] - b.scrollRect[k]) <= 1, `${a.id} scroll.${k}: view=${a.scrollRect[k]} edit=${b.scrollRect[k]}`);
+    }
+    for (const btn of b.buttons) {
+      assert.ok(
+        btn.left >= b.paneRect.x - 1 && btn.right <= b.paneRect.x + b.paneRect.width + 1,
+        `clipped button ${btn.label} in ${b.id}: [${btn.left}, ${btn.right}] vs [${b.paneRect.x}, ${b.paneRect.x + b.paneRect.width}]`,
+      );
+    }
+  }
+  // Verify rows select works and persists.
+  assert.equal(await page.getByLabel('区域 2 行数').inputValue(), '5');
+  await page.mouse.move(10, 10);
+  await page.screenshot({ path: '.impeccable/review/four-col-edit.png' });
+  await page.getByLabel('区域 2 行数').selectOption('4');
+  await page.getByRole('button', { name: '保存布局' }).click();
+  await page.locator('.layout-editor-bar').waitFor({ state: 'hidden' });
+  const savedRows = await page.evaluate(async () => (await (await fetch('/api/library')).json()).settings.layout.children[1].rows);
+  assert.equal(savedRows, 4);
+  await page.setViewportSize({ width: 1440, height: 960 });
+  console.log('PASS frameless panes, blank empty panes, hidden scrollbars, 4x5 row fit, 1:1 edit parity, and unclipped narrow controls');
+
   // Seed rich left + right panes to verify independent vertical scrolling & cross-region drop onto bookmark.
   const twoColLayout = {
     type: 'split',
@@ -372,6 +470,17 @@ try {
     ],
   };
   await seedBookmarks(84, twoColLayout, i => (i < 34 ? 'left-pane' : 'right-pane'));
+  // Verify 1:1 parity on titled panes too.
+  const titledView = await page.locator('[data-region-scroll="left-pane"]').boundingBox();
+  await menuTrigger.click();
+  await page.getByRole('button', { name: '编辑界面', exact: true }).click();
+  await page.locator('.layout-editor-bar').waitFor();
+  const titledEdit = await page.locator('[data-region-scroll="left-pane"]').boundingBox();
+  for (const k of ['x', 'y', 'width', 'height']) {
+    assert.ok(Math.abs(titledView[k] - titledEdit[k]) <= 1, `titled scroll.${k}: view=${titledView[k]} edit=${titledEdit[k]}`);
+  }
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.locator('.layout-editor-bar').waitFor({ state: 'hidden' });
   const leftScroller = page.locator('[data-region-scroll="left-pane"]');
   const rightScroller = page.locator('[data-region-scroll="right-pane"]');
   const indepScroll = await page.evaluate(() => {

@@ -305,7 +305,7 @@ func TestLayoutValidationAndLegacyCompatibility(t *testing.T) {
 		Direction: "horizontal",
 		Sizes:     []float64{35, 65},
 		Children: []LayoutNode{
-			{Type: "pane", ID: "left", Title: "常用", Columns: 3},
+			{Type: "pane", ID: "left", Title: "常用", Columns: 3, Rows: 5},
 			{Type: "pane", ID: "right", Title: "开发"},
 		},
 	}
@@ -364,11 +364,16 @@ func TestLayoutValidationAndLegacyCompatibility(t *testing.T) {
 	if err := validateLibrary(tooMany); err == nil {
 		t.Fatal("layout exceeding max regions accepted")
 	}
-	// Invalid pane columns rejected.
+	// Invalid pane columns / rows rejected.
 	badCols := initialLibrary()
 	badCols.Settings.Layout = &LayoutNode{Type: "pane", ID: "main", Columns: 1}
 	if err := validateLibrary(badCols); err == nil {
 		t.Fatal("invalid pane columns accepted")
+	}
+	badRows := initialLibrary()
+	badRows.Settings.Layout = &LayoutNode{Type: "pane", ID: "main", Rows: 13}
+	if err := validateLibrary(badRows); err == nil {
+		t.Fatal("invalid pane rows accepted")
 	}
 	// Legacy payload without layout or regionId remains valid and omits zero fields.
 	var legacy Library
@@ -385,7 +390,7 @@ func TestLayoutValidationAndLegacyCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), `"columns":0`) {
-		t.Fatalf("zero columns should be omitted: %s", raw)
+	if strings.Contains(string(raw), `"columns":0`) || strings.Contains(string(raw), `"rows":0`) {
+		t.Fatalf("zero columns/rows should be omitted: %s", raw)
 	}
 }

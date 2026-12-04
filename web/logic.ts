@@ -13,6 +13,7 @@ export type PaneNode = {
   id: string;
   title?: string;
   columns?: number;
+  rows?: number;
 };
 export type SplitNode = {
   type: 'split';
@@ -179,6 +180,7 @@ export function normalizeLayout(node: LayoutNode): LayoutNode {
     const out: PaneNode = { type: 'pane', id: node.id };
     if (node.title !== undefined && node.title !== '') out.title = node.title;
     if (node.columns && node.columns >= 2 && node.columns <= 12) out.columns = node.columns;
+    if (node.rows && node.rows >= 1 && node.rows <= 12) out.rows = node.rows;
     return out;
   }
   const normalizedChildren: LayoutNode[] = [];
@@ -216,6 +218,7 @@ export function cleanLayoutForSave(node: LayoutNode): LayoutNode {
       const title = item.title?.trim();
       if (title) out.title = title;
       if (item.columns && item.columns >= 2 && item.columns <= 12) out.columns = item.columns;
+      if (item.rows && item.rows >= 1 && item.rows <= 12) out.rows = item.rows;
       return out;
     }
     return {
@@ -360,7 +363,7 @@ export function removePane(
 export function updatePane(
   root: LayoutNode,
   paneId: string,
-  patch: Partial<Pick<PaneNode, 'title' | 'columns'>>,
+  patch: Partial<Pick<PaneNode, 'title' | 'columns' | 'rows'>>,
 ): LayoutNode {
   if (root.type === 'pane') {
     if (root.id !== paneId) return root;
@@ -372,6 +375,10 @@ export function updatePane(
     if ('columns' in patch) {
       if (!patch.columns || patch.columns < 2 || patch.columns > 12) delete next.columns;
       else next.columns = patch.columns;
+    }
+    if ('rows' in patch) {
+      if (!patch.rows || patch.rows < 1 || patch.rows > 12) delete next.rows;
+      else next.rows = patch.rows;
     }
     return next;
   }

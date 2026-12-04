@@ -270,13 +270,22 @@ function gridStyleForPane(
   if (mobile) {
     return { className: 'bookmark-grid is-fixed', style: { '--columns': mobileDefault } as CSSProperties };
   }
+  const style: Record<string, number> = {};
+  const classes = ['bookmark-grid'];
   if (pane.columns && pane.columns >= 2 && pane.columns <= 12) {
-    return { className: 'bookmark-grid is-fixed', style: { '--columns': pane.columns } as CSSProperties };
+    classes.push('is-fixed');
+    style['--columns'] = pane.columns;
+  } else if (isSingle) {
+    classes.push('is-fixed');
+    style['--columns'] = desktopDefault;
+  } else {
+    classes.push('is-auto');
   }
-  if (isSingle) {
-    return { className: 'bookmark-grid is-fixed', style: { '--columns': desktopDefault } as CSSProperties };
+  if (pane.rows && pane.rows >= 1 && pane.rows <= 12) {
+    classes.push('has-rows');
+    style['--rows'] = pane.rows;
   }
-  return { className: 'bookmark-grid is-auto', style: {} };
+  return { className: classes.join(' '), style: style as CSSProperties };
 }
 
 function RegionPane({
@@ -306,6 +315,7 @@ function RegionPane({
   onDeleteBookmark,
   onRenamePane,
   onChangePaneColumns,
+  onChangePaneRows,
   onSplitPane,
   onSwapPane,
   onRemovePane,
@@ -336,6 +346,7 @@ function RegionPane({
   onDeleteBookmark: (bookmark: Bookmark) => void;
   onRenamePane: (paneId: string, title: string) => void;
   onChangePaneColumns: (paneId: string, columns?: number) => void;
+  onChangePaneRows: (paneId: string, rows?: number) => void;
   onSplitPane: (paneId: string, direction: SplitDirection) => void;
   onSwapPane: (paneId: string) => void;
   onRemovePane: (paneId: string) => void;
@@ -349,8 +360,7 @@ function RegionPane({
   const displayName = paneDisplayName(pane, index);
   const isSwapSource = layoutEditMode && swapSourceId === pane.id;
   const isSwapCandidate = layoutEditMode && Boolean(swapSourceId) && swapSourceId !== pane.id;
-  const showHeader = !layoutEditMode && !mobile && Boolean(trimmedTitle || (!isSingle && filtered));
-  const showQuickAdd = !layoutEditMode && !mobile && !isSingle && !showHeader && !filtered && !busy && !conflict;
+  const showHeader = !mobile && Boolean(trimmedTitle || (!layoutEditMode && !isSingle && filtered && items.length > 0));
   const gridMeta = gridStyleForPane(pane, isSingle, mobile, desktopDefaultCols, mobileDefaultCols);
   const canDrag = !editMode && !filtered && !busy && !conflict && !layoutEditMode;
 
@@ -361,8 +371,9 @@ function RegionPane({
       aria-label={displayName}
       className={[
         'region-pane',
-        isSingle && !layoutEditMode ? 'is-single' : 'is-multi',
+        isSingle ? 'is-single' : 'is-multi',
         layoutEditMode ? 'is-layout-editing' : '',
+        isDraggingAny && !isSingle ? 'is-drag-canvas' : '',
         isDropTarget ? 'is-drop-target' : '',
         isSwapSource ? 'is-swap-source' : '',
         isSwapCandidate ? 'is-swap-candidate' : '',
@@ -391,15 +402,18 @@ function RegionPane({
           busy={busy}
           onRename={onRenamePane}
           onChangeColumns={onChangePaneColumns}
+          onChangeRows={onChangePaneRows}
           onSplit={onSplitPane}
           onSwap={onSwapPane}
           onRemove={onRemovePane}
         />
-      ) : showHeader ? (
-        <header className="region-header">
+      ) : null}
+
+      {showHeader ? (
+        <header className={`region-header ${layoutEditMode ? 'is-spacer' : ''}`} aria-hidden={layoutEditMode || undefined}>
           <h2 className="region-title">{trimmedTitle || displayName}</h2>
-          {filtered ? <span className="region-match-count">{items.length}</span> : null}
-          {!filtered && !busy && !conflict ? (
+          {filtered && !layoutEditMode ? <span className="region-match-count">{items.length}</span> : null}
+          {!filtered && !layoutEditMode && !busy && !conflict ? (
             <button
               type="button"
               className="icon-button region-add-btn"
@@ -411,18 +425,6 @@ function RegionPane({
             </button>
           ) : null}
         </header>
-      ) : null}
-
-      {showQuickAdd ? (
-        <button
-          type="button"
-          className="icon-button region-quick-add"
-          aria-label={`向${displayName}添加书签`}
-          title={`添加到${displayName}`}
-          onClick={() => onAddInRegion(pane.id)}
-        >
-          <Plus size={15} aria-hidden="true" />
-        </button>
       ) : null}
 
       <div className="region-scroll" data-region-scroll={pane.id}>
@@ -445,11 +447,11 @@ function RegionPane({
                 />
               ))}
             </div>
-          ) : (
+          ) : isSwapCandidate ? (
             <div className="region-empty is-preview-empty">
-              <span>{isSwapCandidate ? '点击交换到此位置' : '空区域 · 保存后可添加或拖入书签'}</span>
+              <span>点击交换</span>
             </div>
-          )
+          ) : null
         ) : items.length ? (
           <SortableContext items={items.map(b => b.id)} strategy={rectSortingStrategy}>
             <div className={gridMeta.className} style={gridMeta.style}>
@@ -469,25 +471,13 @@ function RegionPane({
               ))}
             </div>
           </SortableContext>
-        ) : isSingle && !mobile ? (
-          <Empty filtered={filtered} add={() => onAddInRegion(pane.id)} clear={onClearFilters} />
-        ) : filtered ? (
-          <div className="region-empty is-filtered">
-            <span>无匹配收藏</span>
-          </div>
         ) : isSingle ? (
-          <Empty filtered={false} add={() => onAddInRegion(pane.id)} clear={onClearFilters} />
-        ) : (
-          <div className={`region-empty ${isDropTarget && isDraggingAny ? 'is-dropping' : ''}`}>
-            <span>{isDropTarget && isDraggingAny ? '松手放到这个区域' : '此区域暂无书签'}</span>
-            {!isDraggingAny && !busy && !conflict ? (
-              <button type="button" className="text-button" onClick={() => onAddInRegion(pane.id)}>
-                <Plus size={14} aria-hidden="true" />
-                添加书签
-              </button>
-            ) : null}
+          <Empty filtered={filtered} add={() => onAddInRegion(pane.id)} clear={onClearFilters} />
+        ) : isDropTarget && isDraggingAny ? (
+          <div className="region-empty is-dropping">
+            <span>松手放到这里</span>
           </div>
-        )}
+        ) : null}
       </div>
     </section>
   );
@@ -910,6 +900,14 @@ function Workspace({
     setLayoutDirty(true);
   };
 
+  const handleChangePaneRows = (paneId: string, rows?: number) => {
+    if (!layoutDraft) return;
+    const next = updatePane(layoutDraft, paneId, { rows });
+    syncPreservedPanes(next);
+    setLayoutDraft(next);
+    setLayoutDirty(true);
+  };
+
   const handleResizePair = (splitId: string, index: number, desiredFirst: number, snap: boolean) => {
     setLayoutDraft(prev => (prev ? resizeSplitPair(prev, splitId, index, desiredFirst, snap) : prev));
     setLayoutDirty(true);
@@ -1142,6 +1140,7 @@ function Workspace({
           onDeleteBookmark={bookmark => setDialog({ type: 'delete', bookmark })}
           onRenamePane={handleRenamePane}
           onChangePaneColumns={handleChangePaneColumns}
+          onChangePaneRows={handleChangePaneRows}
           onSplitPane={handleSplitPane}
           onSwapPane={handleSwapPane}
           onRemovePane={handleRemovePane}
@@ -1185,282 +1184,255 @@ function Workspace({
   const defaultAddRegionId = mobile ? activeMobilePane?.id : panes[0]?.id;
 
   return (
-    <div className={`app-shell ${panes.length > 1 || layoutEditMode ? 'is-multi-region' : ''}`}>
-      <header className="topbar">
-        <div
-          className={`searchbox ${searchExpanded ? 'is-expanded' : ''} ${layoutEditMode ? 'is-hidden' : ''}`}
-          role="search"
-          aria-hidden={layoutEditMode || undefined}
-          onPointerDown={e => {
-            if (
-              !layoutEditMode &&
-              searchExpanded &&
-              e.target !== searchRef.current &&
-              !(e.target as HTMLElement).closest('button')
-            ) {
-              e.preventDefault();
-              searchRef.current?.focus();
-            }
-          }}
-        >
-          <Search size={18} strokeWidth={1.85} aria-hidden="true" />
-          <input
-            ref={searchRef}
-            tabIndex={layoutEditMode ? -1 : 0}
-            value={inputQuery}
-            aria-label="搜索收藏"
-            placeholder="搜索收藏"
-            title={searchExpanded ? undefined : '搜索收藏'}
-            onFocus={() => setSearchFocused(true)}
-            onBlur={() => setSearchFocused(false)}
-            onCompositionStart={() => {
-              composing.current = true;
-            }}
-            onCompositionEnd={e => {
-              composing.current = false;
-              setInputQuery(e.currentTarget.value);
-              setQuery(e.currentTarget.value);
-            }}
-            onChange={e => {
-              setInputQuery(e.target.value);
-              if (!composing.current) {
-                setQuery(e.target.value);
+    <div className={`app-shell ${panes.length > 1 ? 'is-multi-region' : ''} ${layoutEditMode ? 'is-layout-editing' : ''}`}>
+      <div className="chrome-slot">
+        <header className={`topbar ${layoutEditMode && !mobile ? 'is-masked' : ''}`} aria-hidden={(layoutEditMode && !mobile) || undefined}>
+          <div
+            className={`searchbox ${searchExpanded ? 'is-expanded' : ''} ${layoutEditMode ? 'is-hidden' : ''}`}
+            role="search"
+            aria-hidden={layoutEditMode || undefined}
+            onPointerDown={e => {
+              if (
+                !layoutEditMode &&
+                searchExpanded &&
+                e.target !== searchRef.current &&
+                !(e.target as HTMLElement).closest('button')
+              ) {
+                e.preventDefault();
+                searchRef.current?.focus();
               }
             }}
-            autoComplete="off"
-            spellCheck={false}
-          />
-          {inputQuery ? (
+          >
+            <Search size={18} strokeWidth={1.85} aria-hidden="true" />
+            <input
+              ref={searchRef}
+              tabIndex={layoutEditMode ? -1 : 0}
+              value={inputQuery}
+              aria-label="搜索收藏"
+              placeholder="搜索收藏"
+              title={searchExpanded ? undefined : '搜索收藏'}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
+              onCompositionStart={() => {
+                composing.current = true;
+              }}
+              onCompositionEnd={e => {
+                composing.current = false;
+                setInputQuery(e.currentTarget.value);
+                setQuery(e.currentTarget.value);
+              }}
+              onChange={e => {
+                setInputQuery(e.target.value);
+                if (!composing.current) {
+                  setQuery(e.target.value);
+                }
+              }}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            {inputQuery ? (
+              <button
+                type="button"
+                className="icon-button search-clear"
+                aria-label="清空搜索"
+                onPointerDown={e => e.preventDefault()}
+                onClick={() => {
+                  setInputQuery('');
+                  setQuery('');
+                  searchRef.current?.focus();
+                }}
+              >
+                <X size={15} />
+              </button>
+            ) : null}
+          </div>
+          <div className="menu-anchor">
             <button
+              ref={menuTriggerRef}
               type="button"
-              className="icon-button search-clear"
-              aria-label="清空搜索"
-              onPointerDown={e => e.preventDefault()}
-              onClick={() => {
-                setInputQuery('');
-                setQuery('');
-                searchRef.current?.focus();
+              tabIndex={layoutEditMode && !mobile ? -1 : 0}
+              className={`icon-button menu-trigger ${menuOpen ? 'is-open' : ''}`}
+              aria-label="菜单"
+              title="菜单"
+              aria-expanded={menuOpen}
+              aria-controls="topbar-menu"
+              popoverTarget={supportsPopover ? 'topbar-menu' : undefined}
+              onClick={
+                supportsPopover
+                  ? undefined
+                  : () =>
+                      setMenuOpen(prev => {
+                        const next = !prev;
+                        if (!next) {
+                          setMenuView('main');
+                          setTagQuery('');
+                        }
+                        return next;
+                      })
+              }
+            >
+              <Ellipsis size={19} strokeWidth={1.85} aria-hidden="true" />
+              {selected.length > 0 ? <span className="menu-badge-dot" aria-hidden="true" /> : null}
+            </button>
+            <div
+              id="topbar-menu"
+              ref={menuRef}
+              popover="auto"
+              data-open={!supportsPopover && menuOpen ? 'true' : undefined}
+              className={`topbar-popover ${menuView === 'tags' ? 'is-tags' : ''}`}
+              aria-label={menuView === 'tags' ? '按标签筛选' : '菜单'}
+              onToggle={e => {
+                const open = (e.nativeEvent as ToggleEvent).newState === 'open';
+                setMenuOpen(open);
+                if (!open) {
+                  popoverDismissedAt.current = performance.now();
+                  setMenuView('main');
+                  setTagQuery('');
+                }
               }}
             >
-              <X size={15} />
-            </button>
-          ) : null}
-        </div>
-        <div className="menu-anchor">
-          <button
-            ref={menuTriggerRef}
-            type="button"
-            className={`icon-button menu-trigger ${menuOpen ? 'is-open' : ''}`}
-            aria-label="菜单"
-            title="菜单"
-            aria-expanded={menuOpen}
-            aria-controls="topbar-menu"
-            popoverTarget={supportsPopover ? 'topbar-menu' : undefined}
-            onClick={
-              supportsPopover
-                ? undefined
-                : () =>
-                    setMenuOpen(prev => {
-                      const next = !prev;
-                      if (!next) {
+              {menuView === 'main' ? (
+                <div className="menu-list">
+                  <button
+                    type="button"
+                    className="menu-item menu-item-primary"
+                    disabled={busy || conflict || layoutEditMode}
+                    onClick={() => {
+                      closeMenu(true);
+                      setDialog({ type: 'add', regionId: defaultAddRegionId });
+                    }}
+                  >
+                    <Plus size={16} aria-hidden="true" />
+                    <span>添加书签</span>
+                  </button>
+                  <button
+                    ref={tagsEntryRef}
+                    type="button"
+                    className="menu-item"
+                    disabled={layoutEditMode}
+                    onClick={() => {
+                      setMenuView('tags');
+                      queueMicrotask(() => tagsBackRef.current?.focus({ preventScroll: true }));
+                    }}
+                  >
+                    <Tags size={16} aria-hidden="true" />
+                    <span>标签筛选</span>
+                    <span className="menu-trail">
+                      {selected.length ? <span className="menu-count">{selected.length}</span> : null}
+                      <ChevronRight size={15} aria-hidden="true" />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="menu-item"
+                    disabled={busy || conflict || layoutEditMode || library.bookmarks.length === 0}
+                    onClick={() => {
+                      closeMenu(true);
+                      setEditMode(prev => !prev);
+                    }}
+                  >
+                    <Pencil size={16} aria-hidden="true" />
+                    <span>{editMode ? '完成编辑' : '编辑书签'}</span>
+                  </button>
+                  <hr className="menu-sep" />
+                  <button
+                    type="button"
+                    className="menu-item"
+                    disabled={busy || conflict}
+                    onClick={() => {
+                      closeMenu(true);
+                      if (layoutEditMode) cancelLayoutEdit();
+                      else enterLayoutEdit();
+                    }}
+                  >
+                    <LayoutGrid size={16} aria-hidden="true" />
+                    <span>{layoutEditMode ? '退出界面编辑' : '编辑界面'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="menu-item"
+                    onClick={() => {
+                      closeMenu(true);
+                      setDialog({ type: 'account' });
+                    }}
+                  >
+                    <UserRound size={16} aria-hidden="true" />
+                    <span>账号</span>
+                    <span className="menu-meta">{user.username}</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="tag-panel">
+                  <div className="panel-title">
+                    <button
+                      ref={tagsBackRef}
+                      type="button"
+                      className="icon-button panel-icon-btn"
+                      onClick={() => {
                         setMenuView('main');
                         setTagQuery('');
-                      }
-                      return next;
-                    })
-            }
-          >
-            <Ellipsis size={19} strokeWidth={1.85} aria-hidden="true" />
-            {selected.length > 0 ? <span className="menu-badge-dot" aria-hidden="true" /> : null}
-          </button>
-          <div
-            id="topbar-menu"
-            ref={menuRef}
-            popover="auto"
-            data-open={!supportsPopover && menuOpen ? 'true' : undefined}
-            className={`topbar-popover ${menuView === 'tags' ? 'is-tags' : ''}`}
-            aria-label={menuView === 'tags' ? '按标签筛选' : '菜单'}
-            onToggle={e => {
-              const open = (e.nativeEvent as ToggleEvent).newState === 'open';
-              setMenuOpen(open);
-              if (!open) {
-                popoverDismissedAt.current = performance.now();
-                setMenuView('main');
-                setTagQuery('');
-              }
-            }}
-          >
-            {menuView === 'main' ? (
-              <div className="menu-list">
-                <button
-                  type="button"
-                  className="menu-item menu-item-primary"
-                  disabled={busy || conflict || layoutEditMode}
-                  onClick={() => {
-                    closeMenu(true);
-                    setDialog({ type: 'add', regionId: defaultAddRegionId });
-                  }}
-                >
-                  <Plus size={16} aria-hidden="true" />
-                  <span>添加书签</span>
-                </button>
-                <button
-                  ref={tagsEntryRef}
-                  type="button"
-                  className="menu-item"
-                  disabled={layoutEditMode}
-                  onClick={() => {
-                    setMenuView('tags');
-                    queueMicrotask(() => tagsBackRef.current?.focus({ preventScroll: true }));
-                  }}
-                >
-                  <Tags size={16} aria-hidden="true" />
-                  <span>标签筛选</span>
-                  <span className="menu-trail">
-                    {selected.length ? <span className="menu-count">{selected.length}</span> : null}
-                    <ChevronRight size={15} aria-hidden="true" />
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="menu-item"
-                  disabled={busy || conflict || layoutEditMode || library.bookmarks.length === 0}
-                  onClick={() => {
-                    closeMenu(true);
-                    setEditMode(prev => !prev);
-                  }}
-                >
-                  <Pencil size={16} aria-hidden="true" />
-                  <span>{editMode ? '完成编辑' : '编辑书签'}</span>
-                </button>
-                <hr className="menu-sep" />
-                <button
-                  type="button"
-                  className="menu-item"
-                  disabled={busy || conflict}
-                  onClick={() => {
-                    closeMenu(true);
-                    if (layoutEditMode) cancelLayoutEdit();
-                    else enterLayoutEdit();
-                  }}
-                >
-                  <LayoutGrid size={16} aria-hidden="true" />
-                  <span>{layoutEditMode ? '退出界面编辑' : '编辑界面'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="menu-item"
-                  onClick={() => {
-                    closeMenu(true);
-                    setDialog({ type: 'account' });
-                  }}
-                >
-                  <UserRound size={16} aria-hidden="true" />
-                  <span>账号</span>
-                  <span className="menu-meta">{user.username}</span>
-                </button>
-              </div>
-            ) : (
-              <div className="tag-panel">
-                <div className="panel-title">
-                  <button
-                    ref={tagsBackRef}
-                    type="button"
-                    className="icon-button panel-icon-btn"
-                    onClick={() => {
-                      setMenuView('main');
-                      setTagQuery('');
-                      queueMicrotask(() => tagsEntryRef.current?.focus({ preventScroll: true }));
-                    }}
-                    aria-label="返回菜单"
-                  >
-                    <ArrowLeft size={16} />
-                  </button>
-                  <strong>按标签筛选</strong>
-                  <button
-                    type="button"
-                    className="icon-button panel-icon-btn"
-                    onClick={() => closeMenu(true)}
-                    aria-label="关闭标签面板"
-                  >
-                    <X size={16} />
-                  </button>
+                        queueMicrotask(() => tagsEntryRef.current?.focus({ preventScroll: true }));
+                      }}
+                      aria-label="返回菜单"
+                    >
+                      <ArrowLeft size={16} />
+                    </button>
+                    <strong>按标签筛选</strong>
+                    <button
+                      type="button"
+                      className="icon-button panel-icon-btn"
+                      onClick={() => closeMenu(true)}
+                      aria-label="关闭标签面板"
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                  {allTags.length > 12 && (
+                    <input
+                      aria-label="查找标签"
+                      placeholder="查找标签"
+                      value={tagQuery}
+                      onChange={e => setTagQuery(e.target.value)}
+                    />
+                  )}
+                  <div className="tag-list">
+                    {allTags
+                      .filter(t => t.toLocaleLowerCase().includes(tagQuery.toLocaleLowerCase()))
+                      .map(tag => (
+                        <button
+                          type="button"
+                          className="tag-chip"
+                          key={tag}
+                          aria-pressed={selected.includes(tag)}
+                          onClick={() => {
+                            setSelected(prev => (prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]));
+                          }}
+                        >
+                          {tag}
+                        </button>
+                      ))}
+                    {!allTags.length && <p className="subtle">编辑书签时添加标签，就会显示在这里。</p>}
+                  </div>
+                  <footer className="tag-panel-footer">
+                    <small>多个标签匹配任意一个</small>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => {
+                        setSelected([]);
+                        setTagQuery('');
+                      }}
+                    >
+                      清空
+                    </button>
+                  </footer>
                 </div>
-                {allTags.length > 12 && (
-                  <input
-                    aria-label="查找标签"
-                    placeholder="查找标签"
-                    value={tagQuery}
-                    onChange={e => setTagQuery(e.target.value)}
-                  />
-                )}
-                <div className="tag-list">
-                  {allTags
-                    .filter(t => t.toLocaleLowerCase().includes(tagQuery.toLocaleLowerCase()))
-                    .map(tag => (
-                      <button
-                        type="button"
-                        className="tag-chip"
-                        key={tag}
-                        aria-pressed={selected.includes(tag)}
-                        onClick={() => {
-                          setSelected(prev => (prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]));
-                        }}
-                      >
-                        {tag}
-                      </button>
-                    ))}
-                  {!allTags.length && <p className="subtle">编辑书签时添加标签，就会显示在这里。</p>}
-                </div>
-                <footer className="tag-panel-footer">
-                  <small>多个标签匹配任意一个</small>
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() => {
-                      setSelected([]);
-                      setTagQuery('');
-                    }}
-                  >
-                    清空
-                  </button>
-                </footer>
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </div>
-      </header>
+        </header>
 
-      {error && (
-        <div className="error-banner" role="alert">
-          <span>{error}</span>
-          <button type="button" onClick={() => void reload()} disabled={busy}>
-            <RefreshCw size={15} />
-            刷新收藏
-          </button>
-          <button type="button" className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}>
-            <X size={16} />
-          </button>
-        </div>
-      )}
-
-      {layoutEditMode && layoutDraft ? (
-        <LayoutEditorBar
-          activePreset={activePreset}
-          paneCount={panes.length}
-          hasSplits={layoutDraft.type === 'split'}
-          busy={busy}
-          notice={layoutNotice}
-          swapSourceName={swapSourceName}
-          onSelectPreset={handleSelectPreset}
-          onEqualizeAll={handleEqualizeAll}
-          onOpenDefaults={() => setDialog({ type: 'settings' })}
-          onCancelSwap={() => setSwapSourceId('')}
-          onCancel={cancelLayoutEdit}
-          onSave={() => void handleSaveLayout()}
-        />
-      ) : (
-        <div className={`collection-meta ${showMeta ? 'is-visible' : ''}`}>
+        <div className={`collection-meta ${showMeta ? 'is-visible' : ''} ${layoutEditMode && !mobile ? 'is-masked' : ''}`}>
           {filtered ? (
             <>
               <span>找到 {results.length} 个收藏</span>
@@ -1489,11 +1461,41 @@ function Workspace({
               </button>
             </span>
           ) : null}
-          {busy ? (
+          {busy && !layoutEditMode ? (
             <span className="save-status" role="status">
               保存中…
             </span>
           ) : null}
+        </div>
+
+        {layoutEditMode && layoutDraft ? (
+          <LayoutEditorBar
+            activePreset={activePreset}
+            paneCount={panes.length}
+            hasSplits={layoutDraft.type === 'split'}
+            busy={busy}
+            notice={layoutNotice}
+            swapSourceName={swapSourceName}
+            onSelectPreset={handleSelectPreset}
+            onEqualizeAll={handleEqualizeAll}
+            onOpenDefaults={() => setDialog({ type: 'settings' })}
+            onCancelSwap={() => setSwapSourceId('')}
+            onCancel={cancelLayoutEdit}
+            onSave={() => void handleSaveLayout()}
+          />
+        ) : null}
+      </div>
+
+      {error && (
+        <div className="error-banner" role="alert">
+          <span>{error}</span>
+          <button type="button" onClick={() => void reload()} disabled={busy}>
+            <RefreshCw size={15} />
+            刷新收藏
+          </button>
+          <button type="button" className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}>
+            <X size={16} />
+          </button>
         </div>
       )}
 
@@ -1586,6 +1588,7 @@ function Workspace({
                 busy={busy}
                 onRename={handleRenamePane}
                 onChangeColumns={handleChangePaneColumns}
+                onChangeRows={handleChangePaneRows}
                 onSplit={handleSplitPane}
                 onSwapPair={handleSwapPair}
                 onRemove={handleRemovePane}

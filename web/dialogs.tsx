@@ -532,7 +532,7 @@ export function SettingsDialog({
   return (
     <Modal title="默认列数" close={busy ? () => {} : close}>
       <form noValidate onSubmit={submit}>
-        <p className="subtle">单区模式默认使用电脑列数；多区模式各区域默认按宽度自动排布，也可在「编辑界面」中为单个区域指定固定列数。</p>
+        <p className="subtle">单区模式默认使用电脑列数；多区模式各区域默认按宽度自动排布，也可在「编辑界面」中为单个区域分别指定列数和可视行数。</p>
         <div className="columns settings-columns">
           <label>
             电脑单区列数
@@ -566,7 +566,7 @@ export function SettingsDialog({
             <small>支持 2–6 列</small>
           </label>
         </div>
-        <p className="notice">超出区域高度的书签会在各自区域内独立纵向滚动。</p>
+        <p className="notice">超出区域可视高度的书签可在各自区域内通过滚轮或触控独立滚动，不显示滚动条。</p>
         {error && (
           <p className="form-error" role="alert">
             {error}

@@ -23,6 +23,7 @@ import {
 } from './logic';
 
 const COLUMN_OPTIONS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+const ROW_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
 export function PresetGlyph({ id }: { id: PresetId }) {
   return (
@@ -107,81 +108,79 @@ export function LayoutEditorBar({
   onSave: () => void;
 }) {
   return (
-    <section className="layout-editor-bar" aria-label="编辑界面布局">
-      <div className="layout-bar-top">
-        <div className="layout-bar-heading">
-          <strong>编辑界面</strong>
-          <span className="layout-bar-count">
-            {paneCount} / {MAX_LAYOUT_REGIONS} 区
-          </span>
-        </div>
-        <div className="preset-strip" role="group" aria-label="布局预设">
-          {LAYOUT_PRESETS.map(preset => (
-            <button
-              key={preset.id}
-              type="button"
-              className="preset-btn"
-              aria-pressed={activePreset === preset.id}
-              title={preset.description}
-              disabled={busy}
-              onClick={() => onSelectPreset(preset.id)}
-            >
-              <PresetGlyph id={preset.id} />
-              <span>{preset.label}</span>
-            </button>
-          ))}
-        </div>
-        <div className="layout-bar-actions">
-          {hasSplits ? (
+    <>
+      <section className="layout-editor-bar" aria-label="编辑界面布局">
+        <div className="layout-bar-top">
+          <div className="layout-bar-heading">
+            <strong>编辑界面</strong>
+            <span className="layout-bar-count">
+              {paneCount}/{MAX_LAYOUT_REGIONS}
+            </span>
+          </div>
+          <div className="preset-strip" role="group" aria-label="布局预设">
+            {LAYOUT_PRESETS.map(preset => (
+              <button
+                key={preset.id}
+                type="button"
+                className="preset-btn"
+                aria-pressed={activePreset === preset.id}
+                title={preset.description}
+                disabled={busy}
+                onClick={() => onSelectPreset(preset.id)}
+              >
+                <PresetGlyph id={preset.id} />
+                <span>{preset.label}</span>
+              </button>
+            ))}
+          </div>
+          <div className="layout-bar-actions">
+            {hasSplits ? (
+              <button
+                type="button"
+                className="layout-tool-btn"
+                title="将所有分割区域恢复为等比（也可双击分隔线）"
+                disabled={busy}
+                onClick={onEqualizeAll}
+              >
+                <Equal size={14} aria-hidden="true" />
+                <span>均分</span>
+              </button>
+            ) : null}
             <button
               type="button"
               className="layout-tool-btn"
-              title="将所有分割区域恢复为等比"
+              title="设置默认桌面与手机列数"
               disabled={busy}
-              onClick={onEqualizeAll}
+              onClick={onOpenDefaults}
             >
-              <Equal size={15} aria-hidden="true" />
-              <span>均分</span>
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span>默认列数</span>
             </button>
-          ) : null}
-          <button
-            type="button"
-            className="layout-tool-btn"
-            title="设置默认桌面与手机列数"
-            disabled={busy}
-            onClick={onOpenDefaults}
-          >
-            <SlidersHorizontal size={15} aria-hidden="true" />
-            <span>默认列数</span>
-          </button>
-          <button type="button" className="layout-cancel-btn" disabled={busy} onClick={onCancel}>
-            取消
-          </button>
-          <button type="button" className="primary layout-save-btn" disabled={busy} onClick={onSave}>
-            <Check size={15} aria-hidden="true" />
-            <span>{busy ? '保存中…' : '保存布局'}</span>
-          </button>
+            <button type="button" className="layout-cancel-btn" disabled={busy} onClick={onCancel}>
+              取消
+            </button>
+            <button type="button" className="primary layout-save-btn" disabled={busy} onClick={onSave}>
+              <Check size={14} aria-hidden="true" />
+              <span>{busy ? '保存中…' : '保存布局'}</span>
+            </button>
+          </div>
         </div>
-      </div>
+      </section>
       {swapSourceName || notice ? (
-        <div className="layout-bar-hint" role="status">
+        <div className="layout-editor-toast" role="status">
           {swapSourceName ? (
-            <span className="layout-swap-hint">
+            <>
               <span>已选中「{swapSourceName}」，点击另一个区域以交换位置</span>
               <button type="button" className="text-button" onClick={onCancelSwap}>
                 取消交换
               </button>
-            </span>
+            </>
           ) : (
             <span>{notice}</span>
           )}
         </div>
-      ) : (
-        <div className="layout-bar-hint is-subtle">
-          选择预设快速切换，或在区域内拆分、重命名、调列数；拖动区域间分隔线可调比例，双击均分。
-        </div>
-      )}
-    </section>
+      ) : null}
+    </>
   );
 }
 
@@ -333,6 +332,7 @@ export function PaneEditToolbar({
   busy,
   onRename,
   onChangeColumns,
+  onChangeRows,
   onSplit,
   onSwap,
   onRemove,
@@ -348,6 +348,7 @@ export function PaneEditToolbar({
   busy: boolean;
   onRename: (paneId: string, title: string) => void;
   onChangeColumns: (paneId: string, columns?: number) => void;
+  onChangeRows: (paneId: string, rows?: number) => void;
   onSplit: (paneId: string, direction: SplitDirection) => void;
   onSwap: (paneId: string) => void;
   onRemove: (paneId: string) => void;
@@ -363,7 +364,7 @@ export function PaneEditToolbar({
           value={pane.title || ''}
           maxLength={40}
           disabled={busy}
-          placeholder={`区域 ${index + 1}（可留空）`}
+          placeholder={`区域 ${index + 1}`}
           aria-label={`区域 ${index + 1} 名称`}
           onChange={e => onRename(pane.id, e.target.value)}
           onKeyDown={e => {
@@ -378,67 +379,95 @@ export function PaneEditToolbar({
         </span>
       </div>
       <div className="pane-edit-controls">
-        <select
-          className="pane-cols-select"
-          value={pane.columns ? String(pane.columns) : 'auto'}
-          disabled={busy}
-          aria-label={`${displayName} 每行列数`}
-          title="每行列数"
-          onChange={e => {
-            const val = e.target.value;
-            onChangeColumns(pane.id, val === 'auto' ? undefined : Number(val));
-          }}
-        >
-          <option value="auto">{paneCount === 1 ? `默认 (${defaultDesktopColumns}列)` : '自动列'}</option>
-          {COLUMN_OPTIONS.map(col => (
-            <option key={col} value={col}>
-              {col} 列
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          className="icon-button pane-tool-btn"
-          disabled={!canSplitH}
-          aria-label={`左右拆分 ${displayName}`}
-          title="左右拆分"
-          onClick={() => onSplit(pane.id, 'horizontal')}
-        >
-          <Columns2 size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="icon-button pane-tool-btn"
-          disabled={!canSplitV}
-          aria-label={`上下拆分 ${displayName}`}
-          title="上下拆分"
-          onClick={() => onSplit(pane.id, 'vertical')}
-        >
-          <Rows2 size={15} aria-hidden="true" />
-        </button>
-        {paneCount > 1 ? (
+        <div className="pane-grid-selects">
+          <select
+            className="pane-cols-select"
+            value={pane.columns ? String(pane.columns) : 'auto'}
+            disabled={busy}
+            aria-label={`${displayName} 列数`}
+            title="每行列数"
+            onChange={e => {
+              const val = e.target.value;
+              onChangeColumns(pane.id, val === 'auto' ? undefined : Number(val));
+            }}
+          >
+            <option value="auto">{paneCount === 1 ? `${defaultDesktopColumns}列` : '自动列'}</option>
+            {COLUMN_OPTIONS.map(col => (
+              <option key={col} value={col}>
+                {col}列
+              </option>
+            ))}
+          </select>
+          <select
+            className="pane-cols-select"
+            value={pane.rows ? String(pane.rows) : 'auto'}
+            disabled={busy}
+            aria-label={`${displayName} 行数`}
+            title="可视行数（按区域高度自适应行高）"
+            onChange={e => {
+              const val = e.target.value;
+              onChangeRows(pane.id, val === 'auto' ? undefined : Number(val));
+            }}
+          >
+            <option value="auto">自动行</option>
+            {ROW_OPTIONS.map(row => (
+              <option key={row} value={row}>
+                {row}行
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="pane-tool-group">
           <button
             type="button"
-            className={`icon-button pane-tool-btn ${isSwapSource ? 'is-active' : ''} ${isSwapCandidate ? 'is-candidate' : ''}`}
-            disabled={busy}
-            aria-pressed={isSwapSource}
-            aria-label={isSwapSource ? `取消交换 ${displayName}` : isSwapCandidate ? `与 ${displayName} 交换位置` : `交换 ${displayName} 的位置`}
-            title={isSwapSource ? '取消交换' : isSwapCandidate ? '点击交换到此位置' : '交换位置'}
-            onClick={() => onSwap(pane.id)}
+            className="icon-button pane-tool-btn"
+            disabled={!canSplitH}
+            aria-label={`左右拆分 ${displayName}`}
+            title="左右拆分"
+            onClick={() => onSplit(pane.id, 'horizontal')}
           >
-            {isSwapSource ? <X size={15} aria-hidden="true" /> : <ArrowLeftRight size={15} aria-hidden="true" />}
+            <Columns2 size={14} aria-hidden="true" />
           </button>
-        ) : null}
-        <button
-          type="button"
-          className="icon-button pane-tool-btn is-danger"
-          disabled={busy || paneCount <= 1}
-          aria-label={`删除 ${displayName}`}
-          title={bookmarkCount > 0 ? '删除区域（书签会移入相邻区域）' : '删除区域'}
-          onClick={() => onRemove(pane.id)}
-        >
-          <Trash2 size={15} aria-hidden="true" />
-        </button>
+          <button
+            type="button"
+            className="icon-button pane-tool-btn"
+            disabled={!canSplitV}
+            aria-label={`上下拆分 ${displayName}`}
+            title="上下拆分"
+            onClick={() => onSplit(pane.id, 'vertical')}
+          >
+            <Rows2 size={14} aria-hidden="true" />
+          </button>
+          {paneCount > 1 ? (
+            <button
+              type="button"
+              className={`icon-button pane-tool-btn ${isSwapSource ? 'is-active' : ''} ${isSwapCandidate ? 'is-candidate' : ''}`}
+              disabled={busy}
+              aria-pressed={isSwapSource}
+              aria-label={
+                isSwapSource
+                  ? `取消交换 ${displayName}`
+                  : isSwapCandidate
+                    ? `与 ${displayName} 交换位置`
+                    : `交换 ${displayName} 的位置`
+              }
+              title={isSwapSource ? '取消交换' : isSwapCandidate ? '点击交换到此位置' : '交换位置'}
+              onClick={() => onSwap(pane.id)}
+            >
+              {isSwapSource ? <X size={14} aria-hidden="true" /> : <ArrowLeftRight size={14} aria-hidden="true" />}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="icon-button pane-tool-btn is-danger"
+            disabled={busy || paneCount <= 1}
+            aria-label={`删除 ${displayName}`}
+            title={bookmarkCount > 0 ? '删除区域（书签会移入相邻区域）' : '删除区域'}
+            onClick={() => onRemove(pane.id)}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -452,6 +481,7 @@ export function MobileLayoutEditor({
   busy,
   onRename,
   onChangeColumns,
+  onChangeRows,
   onSplit,
   onSwapPair,
   onRemove,
@@ -463,6 +493,7 @@ export function MobileLayoutEditor({
   busy: boolean;
   onRename: (paneId: string, title: string) => void;
   onChangeColumns: (paneId: string, columns?: number) => void;
+  onChangeRows: (paneId: string, rows?: number) => void;
   onSplit: (paneId: string, direction: SplitDirection) => void;
   onSwapPair: (aId: string, bId: string) => void;
   onRemove: (paneId: string) => void;
@@ -487,72 +518,93 @@ export function MobileLayoutEditor({
               <span className="pane-count-pill">{count} 条</span>
             </div>
             <div className="mobile-layout-card-actions">
-              <select
-                className="pane-cols-select"
-                value={pane.columns ? String(pane.columns) : 'auto'}
-                disabled={busy}
-                aria-label={`${name} 桌面列数`}
-                onChange={e => {
-                  const val = e.target.value;
-                  onChangeColumns(pane.id, val === 'auto' ? undefined : Number(val));
-                }}
-              >
-                <option value="auto">
-                  {panes.length === 1 ? `桌面默认 (${defaultDesktopColumns}列)` : '桌面自动列'}
-                </option>
-                {COLUMN_OPTIONS.map(col => (
-                  <option key={col} value={col}>
-                    桌面 {col} 列
+              <div className="pane-grid-selects">
+                <select
+                  className="pane-cols-select"
+                  value={pane.columns ? String(pane.columns) : 'auto'}
+                  disabled={busy}
+                  aria-label={`${name} 桌面列数`}
+                  onChange={e => {
+                    const val = e.target.value;
+                    onChangeColumns(pane.id, val === 'auto' ? undefined : Number(val));
+                  }}
+                >
+                  <option value="auto">
+                    {panes.length === 1 ? `默认${defaultDesktopColumns}列` : '自动列'}
                   </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="icon-button pane-tool-btn"
-                disabled={busy || index === 0}
-                aria-label={`上移 ${name}`}
-                onClick={() => onSwapPair(pane.id, panes[index - 1].id)}
-              >
-                <ArrowUp size={15} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="icon-button pane-tool-btn"
-                disabled={busy || index === panes.length - 1}
-                aria-label={`下移 ${name}`}
-                onClick={() => onSwapPair(pane.id, panes[index + 1].id)}
-              >
-                <ArrowDown size={15} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="icon-button pane-tool-btn"
-                disabled={busy || !canSplitPane(root, pane.id, 'horizontal')}
-                aria-label={`左右拆分 ${name}`}
-                title="左右拆分"
-                onClick={() => onSplit(pane.id, 'horizontal')}
-              >
-                <Columns2 size={15} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="icon-button pane-tool-btn"
-                disabled={busy || !canSplitPane(root, pane.id, 'vertical')}
-                aria-label={`上下拆分 ${name}`}
-                title="上下拆分"
-                onClick={() => onSplit(pane.id, 'vertical')}
-              >
-                <Rows2 size={15} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="icon-button pane-tool-btn is-danger"
-                disabled={busy || panes.length <= 1}
-                aria-label={`删除 ${name}`}
-                onClick={() => onRemove(pane.id)}
-              >
-                <Trash2 size={15} aria-hidden="true" />
-              </button>
+                  {COLUMN_OPTIONS.map(col => (
+                    <option key={col} value={col}>
+                      {col}列
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="pane-cols-select"
+                  value={pane.rows ? String(pane.rows) : 'auto'}
+                  disabled={busy}
+                  aria-label={`${name} 桌面行数`}
+                  onChange={e => {
+                    const val = e.target.value;
+                    onChangeRows(pane.id, val === 'auto' ? undefined : Number(val));
+                  }}
+                >
+                  <option value="auto">自动行</option>
+                  {ROW_OPTIONS.map(row => (
+                    <option key={row} value={row}>
+                      {row}行
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="pane-tool-group">
+                <button
+                  type="button"
+                  className="icon-button pane-tool-btn"
+                  disabled={busy || index === 0}
+                  aria-label={`上移 ${name}`}
+                  onClick={() => onSwapPair(pane.id, panes[index - 1].id)}
+                >
+                  <ArrowUp size={15} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button pane-tool-btn"
+                  disabled={busy || index === panes.length - 1}
+                  aria-label={`下移 ${name}`}
+                  onClick={() => onSwapPair(pane.id, panes[index + 1].id)}
+                >
+                  <ArrowDown size={15} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button pane-tool-btn"
+                  disabled={busy || !canSplitPane(root, pane.id, 'horizontal')}
+                  aria-label={`左右拆分 ${name}`}
+                  title="左右拆分"
+                  onClick={() => onSplit(pane.id, 'horizontal')}
+                >
+                  <Columns2 size={15} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button pane-tool-btn"
+                  disabled={busy || !canSplitPane(root, pane.id, 'vertical')}
+                  aria-label={`上下拆分 ${name}`}
+                  title="上下拆分"
+                  onClick={() => onSplit(pane.id, 'vertical')}
+                >
+                  <Rows2 size={15} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button pane-tool-btn is-danger"
+                  disabled={busy || panes.length <= 1}
+                  aria-label={`删除 ${name}`}
+                  onClick={() => onRemove(pane.id)}
+                >
+                  <Trash2 size={15} aria-hidden="true" />
+                </button>
+              </div>
             </div>
           </div>
         );

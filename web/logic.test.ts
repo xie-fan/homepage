@@ -81,12 +81,14 @@ test('split tree operations: split, flatten, remove, resize, equalize, swap and 
   const titled = updatePane(updatePane(s1.layout, 'main', { title: ' 工作 ' }), s1.createdId!, {
     title: '娱乐',
     columns: 4,
+    rows: 5,
   });
   const swapped = swapPanes(titled, 'main', s1.createdId!);
   assert.deepEqual(collectPanes(swapped).map(p => p.id), [s1.createdId!, 'main']);
   const cleaned = cleanLayoutForSave(swapped);
   assert.equal(collectPanes(cleaned)[1].title, '工作');
   assert.equal(collectPanes(cleaned)[0].columns, 4);
+  assert.equal(collectPanes(cleaned)[0].rows, 5);
 
   // Removing returns adjacent fallback and collapses single-child split.
   const removed = removePane(s2.layout, s1.createdId!);
