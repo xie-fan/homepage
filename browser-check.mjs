@@ -235,9 +235,12 @@ try {
   await page.getByRole('button', { name: '清空筛选' }).click();
   console.log('PASS search, IME composition, OR tag filter and Escape layering');
 
-  // Right-click edit mode & drag lock.
+  // Right-click edit mode without vertical layout shift.
+  const preEditStage = await page.locator('.collection').boundingBox();
   await page.getByRole('link', { name: 'GitHub', exact: true }).click({ button: 'right' });
   await page.locator('.bookmark-delete').first().waitFor();
+  const inEditStage = await page.locator('.collection').boundingBox();
+  assert.ok(Math.abs(inEditStage.y - preEditStage.y) <= 0.5, `edit mode shifted stage y: ${preEditStage.y} -> ${inEditStage.y}`);
   await page.getByRole('button', { name: '编辑 GitHub', exact: true }).click();
   await page.getByLabel('标题', { exact: true }).fill('GitHub 项目');
   await page.getByRole('button', { name: '保存修改' }).click();
@@ -245,10 +248,19 @@ try {
   await page.getByRole('button', { name: '编辑 GitHub 项目', exact: true }).waitFor();
   await page.keyboard.press('Escape');
   await page.getByRole('link', { name: 'GitHub 项目', exact: true }).waitFor();
-  console.log('PASS right-click edit mode and inline edit');
+  console.log('PASS right-click edit mode and inline edit (zero layout shift)');
 
-  // Intra-region drag reorder persisted.
+  // Intra-region drag reorder persisted without vertical layout shift while PUT /api/library is in flight.
   const beforeOrder = await page.evaluate(async () => (await (await fetch('/api/library')).json()).bookmarks.map(b => b.id));
+  const stageBeforeDrag = await page.locator('.collection').boundingBox();
+  let duringSaveY = stageBeforeDrag.y;
+  let duringSaveHeight = stageBeforeDrag.height;
+  await page.route('**/api/library', async route => {
+    if (route.request().method() === 'PUT') {
+      await new Promise(r => setTimeout(r, 220));
+    }
+    await route.continue();
+  });
   const firstTile = await page.locator('.bookmark-link').nth(0).boundingBox();
   const thirdTile = await page.locator('.bookmark-link').nth(2).boundingBox();
   await page.mouse.move(firstTile.x + firstTile.width / 2, firstTile.y + 30);
@@ -256,10 +268,17 @@ try {
   await page.mouse.move(thirdTile.x + thirdTile.width / 2, thirdTile.y + 30, { steps: 14 });
   await page.waitForTimeout(180);
   await page.mouse.up();
-  await page.waitForTimeout(400);
+  await page.waitForTimeout(80);
+  const stageSaving = await page.locator('.collection').boundingBox();
+  duringSaveY = stageSaving.y;
+  duringSaveHeight = stageSaving.height;
+  await page.waitForTimeout(420);
+  await page.unroute('**/api/library');
+  assert.ok(Math.abs(duringSaveY - stageBeforeDrag.y) <= 0.5, `drag save shifted stage y: ${stageBeforeDrag.y} -> ${duringSaveY}`);
+  assert.ok(Math.abs(duringSaveHeight - stageBeforeDrag.height) <= 0.5, `drag save changed stage height: ${stageBeforeDrag.height} -> ${duringSaveHeight}`);
   const afterOrder = await page.evaluate(async () => (await (await fetch('/api/library')).json()).bookmarks.map(b => b.id));
   assert.equal(afterOrder[2], beforeOrder[0]);
-  console.log('PASS intra-region desktop drag reorder persisted');
+  console.log('PASS intra-region desktop drag reorder persisted with zero vertical jitter');
 
   // Layout editor: presets, default columns modal light-dismiss check, split, drag divider, swap, remove, cancel discard.
   await menuTrigger.click();
@@ -356,6 +375,7 @@ try {
   await page.waitForTimeout(450);
   assert.equal(await page.locator('.region-pane').nth(1).locator('.bookmark').count(), 1);
   await page.reload();
+  await page.getByRole('heading', { name: '自托管' }).waitFor();
   assert.equal(await page.locator('.region-pane').nth(1).locator('.bookmark').count(), 1);
   assert.equal((await page.locator('.region-pane').nth(1).locator('.bookmark-title').first().innerText()).trim(), movedTitle);
   console.log('PASS cross-region drag into empty pane persisted');

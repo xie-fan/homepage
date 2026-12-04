@@ -606,10 +606,26 @@ button.danger {
   background: color-mix(in srgb, var(--accent) 18%, var(--surface));
 }
 
-.edit-mode-bar {
+.floating-status-pill {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: calc(100dvw - 32px);
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 6px 24px rgb(22 34 52 / 12%);
+  font-size: 12.5px;
+}
+
+.edit-mode-bar {
   color: var(--accent);
   font-weight: 500;
   min-width: 0;
@@ -622,15 +638,32 @@ button.danger {
 }
 
 .edit-mode-bar .text-button {
-  padding: 4px 6px;
-  min-height: 28px;
+  padding: 2px 6px;
+  min-height: 24px;
   font-size: 12px;
   font-weight: 600;
   flex-shrink: 0;
 }
 
-.save-status {
-  min-width: 0;
+.save-status-pill {
+  color: var(--muted);
+  pointer-events: none;
+  animation: status-pill-in .14s ease-out .25s both;
+}
+
+.edit-mode-bar + .save-status-pill {
+  bottom: 60px;
+}
+
+@keyframes status-pill-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 4px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
 }
 
 /* Compact single-row layout editor bar overlaid strictly inside the 76px chrome slot */

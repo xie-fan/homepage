@@ -628,7 +628,7 @@ function Workspace({
   useEffect(() => {
     if (!editMode) return;
     let blankDown = false;
-    const ignore = 'button, a, input, select, textarea, summary, label, dialog, .topbar-popover, .searchbox, .bookmark-inner';
+    const ignore = 'button, a, input, select, textarea, summary, label, dialog, .topbar-popover, .searchbox, .bookmark-inner, .floating-status-pill';
     const onDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       blankDown = !dialogOpenRef.current && e.button === 0 && !!target && target.isConnected && !target.closest(ignore);
@@ -1102,7 +1102,7 @@ function Workspace({
   const mobileDefaultCols = library.settings.mobile.columns || 4;
   const activeBookmark = bookmarks.find(b => b.id === dragID);
   const searchExpanded = !layoutEditMode && (searchFocused || Boolean(inputQuery));
-  const showMeta = !layoutEditMode && (filtered || editMode || busy);
+  const showMeta = !layoutEditMode && filtered;
   const activePreset = layoutDraft ? detectPresetId(layoutDraft) : 'custom';
   const swapSourceIdx = swapSourceId ? panes.findIndex(p => p.id === swapSourceId) : -1;
   const swapSourceName = swapSourceIdx >= 0 ? paneDisplayName(panes[swapSourceIdx], swapSourceIdx) : '';
@@ -1453,19 +1453,6 @@ function Workspace({
               </button>
             </>
           ) : null}
-          {editMode ? (
-            <span className="edit-mode-bar" role="status">
-              <span>{mobile ? '编辑模式 · 点空白退出' : '编辑模式 · 点击图标修改，点击空白退出'}</span>
-              <button type="button" className="text-button" onClick={() => setEditMode(false)}>
-                完成
-              </button>
-            </span>
-          ) : null}
-          {busy && !layoutEditMode ? (
-            <span className="save-status" role="status">
-              保存中…
-            </span>
-          ) : null}
         </div>
 
         {layoutEditMode && layoutDraft ? (
@@ -1648,6 +1635,21 @@ function Workspace({
           ) : null}
         </DragOverlay>
       </DndContext>
+
+      {!layoutEditMode && editMode ? (
+        <div className="floating-status-pill edit-mode-bar" role="status">
+          <span>{mobile ? '编辑模式 · 点空白退出' : '编辑模式 · 点击图标修改，点击空白退出'}</span>
+          <button type="button" className="text-button" onClick={() => setEditMode(false)}>
+            完成
+          </button>
+        </div>
+      ) : null}
+
+      {!layoutEditMode && busy ? (
+        <div className="floating-status-pill save-status-pill" role="status">
+          保存中…
+        </div>
+      ) : null}
 
       {dialog?.type === 'add' || dialog?.type === 'edit' ? (
         <BookmarkEditor
