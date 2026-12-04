@@ -14,12 +14,16 @@ import (
 	"golang.org/x/net/html"
 )
 
-var blockedNetworks = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("2001::/32"),
-	netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("64:ff9b::/96"),
-}
+var (
+	errPrivateAddress  = errors.New("不抓取内网或保留地址")
+	errUnsupportedPort = errors.New("只抓取标准 HTTP/HTTPS 端口")
+	blockedNetworks    = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("2001::/32"),
+		netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("64:ff9b::/96"),
+	}
+)
 
 func publicIP(addr netip.Addr) bool {
 	addr = addr.Unmap()
@@ -42,7 +46,7 @@ func publicDial(ctx context.Context, network, address string) (net.Conn, error) 
 		return nil, err
 	}
 	if port != "80" && port != "443" {
-		return nil, errors.New("只抓取标准 HTTP/HTTPS 端口")
+		return nil, errUnsupportedPort
 	}
 	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
@@ -53,7 +57,7 @@ func publicDial(ctx context.Context, network, address string) (net.Conn, error) 
 	}
 	for _, ip := range addrs {
 		if !publicIP(ip) {
-			return nil, errors.New("不抓取内网或保留地址")
+			return nil, errPrivateAddress
 		}
 	}
 	// Pin the validated IP at dial time, avoiding a second DNS lookup/rebinding.
@@ -136,10 +140,10 @@ func (a *App) metadata(w http.ResponseWriter, r *http.Request, u User) {
 		return
 	}
 	if !validURL(in.URL) {
-		fail(w, 400, "请输入有效的 HTTP/HTTPS 网址")
+		fail(w, 400, invalidURLMessage)
 		return
 	}
-	if !a.allow("metadata:"+u.Username, 60) {
+	if !a.allow("metadata:"+u.Username, 60, defaultRateWindow) {
 		fail(w, 429, "获取次数较多，请手动填写标题，稍后重试")
 		return
 	}
@@ -151,27 +155,35 @@ func (a *App) metadata(w http.ResponseWriter, r *http.Request, u User) {
 		return
 	}
 	parsed, _ := url.Parse(in.URL)
-	result := map[string]string{"title": parsed.Hostname(), "icon": "", "warning": "无法获取网站信息，可手动填写后保存。内网网址可收藏，但不会自动抓取。"}
+	result := map[string]string{"title": parsed.Hostname(), "icon": "", "warning": "无法获取网站信息，可手动填写后保存。"}
 	request, err := http.NewRequestWithContext(r.Context(), "GET", in.URL, nil)
 	if err != nil {
-		fail(w, 400, "网址无效")
+		fail(w, 400, invalidURLMessage)
 		return
 	}
 	request.Header.Set("User-Agent", "Homepage/1.0 (bookmark metadata)")
 	response, err := metadataClient().Do(request)
-	if err == nil {
-		defer response.Body.Close()
-		if response.StatusCode >= 200 && response.StatusCode < 300 && (strings.Contains(response.Header.Get("Content-Type"), "text/html") || strings.Contains(response.Header.Get("Content-Type"), "application/xhtml+xml")) {
-			title, icon := parseMetadata(response.Body, response.Request.URL)
-			if title != "" {
-				result["title"] = title
-			}
-			if icon == "" {
-				icon = response.Request.URL.ResolveReference(&url.URL{Path: "/favicon.ico"}).String()
-			}
-			result["icon"] = icon
-			result["warning"] = ""
+	if err != nil {
+		switch {
+		case errors.Is(err, errPrivateAddress):
+			result["warning"] = "内网或保留地址可收藏，但不会自动抓取，请手动填写后保存。"
+		case errors.Is(err, errUnsupportedPort):
+			result["warning"] = "非标准端口网址可收藏，但不会自动抓取，请手动填写后保存。"
 		}
+		send(w, 200, result)
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode >= 200 && response.StatusCode < 300 && (strings.Contains(response.Header.Get("Content-Type"), "text/html") || strings.Contains(response.Header.Get("Content-Type"), "application/xhtml+xml")) {
+		title, icon := parseMetadata(response.Body, response.Request.URL)
+		if title != "" {
+			result["title"] = title
+		}
+		if icon == "" {
+			icon = response.Request.URL.ResolveReference(&url.URL{Path: "/favicon.ico"}).String()
+		}
+		result["icon"] = icon
+		result["warning"] = ""
 	}
 	send(w, 200, result)
 }

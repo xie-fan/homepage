@@ -113,6 +113,16 @@ func TestIsolationConflictValidationAndSecurity(t *testing.T) {
 	if title != "A & B" || icon != "https://example.com/icon.png" {
 		t.Fatal(title, icon)
 	}
+	if rec := request("POST", "/api/login", map[string]string{"username": "   ", "password": ""}, nil, "http://localhost"); rec.Code != 400 {
+		t.Fatalf("empty login should return 400, got %d", rec.Code)
+	}
+	var boot SessionBootstrap
+	if rec := request("GET", "/api/bootstrap", nil, admin, ""); rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &boot) != nil || boot.Username != "admin" || len(boot.Library.Bookmarks) != 1 {
+		t.Fatalf("bootstrap mismatch: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := request("GET", "/does-not-exist", nil, nil, ""); rec.Code != 404 || !strings.Contains(rec.Header().Get("Content-Type"), "text/html") || !strings.Contains(rec.Body.String(), "页面不存在") {
+		t.Fatalf("custom 404 mismatch: %d %s %s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
 	if rec := request("POST", "/api/logout", map[string]any{}, admin, "http://localhost"); rec.Code != 200 {
 		t.Fatal("logout failed")
 	}
@@ -182,16 +192,28 @@ func TestTrustedProxyClientIPAndLoginRateLimit(t *testing.T) {
 		return rec
 	}
 
-	for range 30 {
+	for range loginRateLimit {
 		if rec := postLogin("172.18.0.1:40000", "9.9.9.9, 203.0.113.9", "owner", "wrong-password-123"); rec.Code != 401 {
 			t.Fatalf("expected 401 before limit, got %d", rec.Code)
 		}
 	}
-	if rec := postLogin("172.18.0.1:40001", "8.8.8.8, 203.0.113.9", "owner", "wrong-password-123"); rec.Code != 429 {
-		t.Fatalf("expected attacker IP to be rate limited with 429, got %d", rec.Code)
+	if rec := postLogin("172.18.0.1:40001", "8.8.8.8, 203.0.113.9", "owner", "wrong-password-123"); rec.Code != 429 || !strings.Contains(rec.Body.String(), "30 分钟") {
+		t.Fatalf("expected attacker IP to be rate limited with 429, got %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := postLogin("172.18.0.1:40002", "198.51.100.7", "owner", "owner-password-123"); rec.Code != 200 {
 		t.Fatalf("owner IP behind same proxy should not be blocked, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Successful login clears prior failed count for that IP.
+	for range 3 {
+		if rec := postLogin("172.18.0.1:40003", "198.51.100.8", "owner", "wrong-password-123"); rec.Code != 401 {
+			t.Fatalf("expected 401, got %d", rec.Code)
+		}
+	}
+	if rec := postLogin("172.18.0.1:40004", "198.51.100.8", "owner", "owner-password-123"); rec.Code != 200 {
+		t.Fatalf("valid login before limit should succeed, got %d", rec.Code)
+	}
+	if rec := postLogin("172.18.0.1:40005", "198.51.100.8", "owner", "owner-password-123"); rec.Code != 200 {
+		t.Fatalf("subsequent valid login should not be blocked after reset, got %d", rec.Code)
 	}
 }
 

@@ -3,6 +3,13 @@ export type Grid = { columns: number; rows: number };
 export type Settings = { desktop: Grid; mobile: Grid };
 export type Library = { version: number; bookmarks: Bookmark[]; settings: Settings };
 export type User = { id: number; username: string; admin: boolean };
+export type SessionBootstrap = User & { library: Library };
+export type SaveResult = { ok: boolean; error?: string };
+
+const utf8Encoder = new TextEncoder();
+export function utf8Length(value: string): number {
+  return utf8Encoder.encode(value).length;
+}
 
 export function normalizeURL(input: string): string {
   let raw = input.trim();

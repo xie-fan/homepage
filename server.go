@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -28,6 +29,18 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 )
+
+const (
+	sessionTTL         = 30 * 24 * time.Hour
+	sessionRenewWindow = 29 * 24 * time.Hour
+	loginRateLimit     = 5
+	loginRateWindow    = 30 * time.Minute
+	defaultRateWindow  = 15 * time.Minute
+	invalidURLMessage  = "请输入不含账号密码的 HTTP/HTTPS 网址"
+	notFoundHTML       = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>页面不存在 · 收藏</title><style>:root{font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#202630;background:#f7f8fa;--card:#fff;--muted:#606b7a;--line:#dce1e8;--accent:#285fde}@media(prefers-color-scheme:dark){:root{color:#e6ebf3;background:#14181f;--card:#1c222c;--muted:#a0adbf;--line:#364151;--accent:#88b1ff}}body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px;box-sizing:border-box}main{max-width:380px;width:100%;padding:32px;border:1px solid var(--line);border-radius:16px;background:var(--card);text-align:center}h1{margin:0 0 10px;font-size:22px}p{margin:0 0 24px;color:var(--muted);font-size:14px;line-height:1.7}a{display:inline-block;padding:10px 18px;border-radius:8px;background:var(--accent);color:#fff;text-decoration:none;font-size:14px}@media(prefers-color-scheme:dark){a{color:#101e35}}</style></head><body><main><h1>页面不存在</h1><p>你访问的地址不存在，可能已被移动或输入有误。</p><a href="/">返回首页</a></main></body></html>`
+)
+
+var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,32}$`)
 
 type Bookmark struct {
 	ID    string   `json:"id"`
@@ -54,15 +67,14 @@ type User struct {
 	Username string `json:"username"`
 	Admin    bool   `json:"admin"`
 }
+type SessionBootstrap struct {
+	User
+	Library Library `json:"library"`
+}
 type attempt struct {
 	Count int
 	Until time.Time
 }
-
-const (
-	sessionTTL         = 30 * 24 * time.Hour
-	sessionRenewWindow = 29 * 24 * time.Hour
-)
 
 type App struct {
 	db             *sql.DB
@@ -197,8 +209,6 @@ func openDB(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,32}$`)
-
 func credentialsOK(username, password string) bool {
 	return usernamePattern.MatchString(username) && len(password) >= 10 && len(password) <= 72
 }
@@ -303,6 +313,13 @@ func (a *App) routes() http.Handler {
 		send(w, 200, map[string]bool{"ok": true})
 	}))
 	mux.HandleFunc("GET /api/me", a.auth(func(w http.ResponseWriter, r *http.Request, u User) { send(w, 200, u) }))
+	mux.HandleFunc("GET /api/bootstrap", a.auth(func(w http.ResponseWriter, r *http.Request, u User) {
+		lib, ok := a.readLibrary(w, r, u.ID)
+		if !ok {
+			return
+		}
+		send(w, 200, SessionBootstrap{User: u, Library: lib})
+	}))
 	mux.HandleFunc("GET /api/library", a.auth(a.getLibrary))
 	mux.HandleFunc("PUT /api/library", a.auth(a.putLibrary))
 	mux.HandleFunc("POST /api/metadata", a.auth(a.metadata))
@@ -341,7 +358,7 @@ func (a *App) routes() http.Handler {
 		if !decode(w, r, &in) {
 			return
 		}
-		if !a.allow("password:"+fmt.Sprint(u.ID), 10) {
+		if !a.allow("password:"+fmt.Sprint(u.ID), 10, defaultRateWindow) {
 			fail(w, 429, "尝试过多，请 15 分钟后重试")
 			return
 		}
@@ -383,7 +400,7 @@ func (a *App) routes() http.Handler {
 		send(w, 200, map[string]bool{"ok": true})
 	}))
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { fail(w, 404, "接口不存在") })
-	mux.Handle("/", http.FileServer(http.Dir("dist")))
+	mux.Handle("/", serveStatic("dist"))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -409,7 +426,43 @@ func (a *App) routes() http.Handler {
 		mux.ServeHTTP(w, r)
 	})
 }
-func (a *App) allow(key string, limit int) bool {
+func serveStatic(dir string) http.Handler {
+	fs := http.Dir(dir)
+	fileServer := http.FileServer(fs)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clean := path.Clean("/" + r.URL.Path)
+		f, err := fs.Open(clean)
+		if err != nil {
+			writeNotFound(w, r)
+			return
+		}
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if statErr != nil {
+			writeNotFound(w, r)
+			return
+		}
+		if info.IsDir() {
+			indexFile, indexErr := fs.Open(path.Join(clean, "index.html"))
+			if indexErr != nil {
+				writeNotFound(w, r)
+				return
+			}
+			_ = indexFile.Close()
+		}
+		fileServer.ServeHTTP(w, r)
+	})
+}
+
+func writeNotFound(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusNotFound)
+	if r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, notFoundHTML)
+	}
+}
+
+func (a *App) allow(key string, limit int, window time.Duration) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
@@ -420,7 +473,7 @@ func (a *App) allow(key string, limit int) bool {
 	}
 	v := a.attempts[key]
 	if v.Count == 0 {
-		v.Until = now.Add(15 * time.Minute)
+		v.Until = now.Add(window)
 	}
 	if v.Count >= limit {
 		return false
@@ -432,11 +485,18 @@ func (a *App) allow(key string, limit int) bool {
 	a.attempts[key] = v
 	return true
 }
+
+func (a *App) clearAttempt(key string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.attempts, key)
+}
+
 func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	ip := a.clientIP(r)
-	if !a.allow("login:"+ip, 30) {
+	if !a.allow("login:"+ip, loginRateLimit, loginRateWindow) {
 		log.Printf("login rate limited: ip=%s", ip)
-		fail(w, 429, "登录尝试过多，请 15 分钟后重试")
+		fail(w, 429, "登录尝试过多，请 30 分钟后重试")
 		return
 	}
 	var in struct {
@@ -444,6 +504,11 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if !decode(w, r, &in) {
+		return
+	}
+	in.Username = strings.TrimSpace(in.Username)
+	if in.Username == "" || in.Password == "" {
+		fail(w, 400, "请输入用户名和密码")
 		return
 	}
 	var u User
@@ -471,9 +536,14 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "登录失败，请重试")
 		return
 	}
+	lib, ok := a.readLibrary(w, r, u.ID)
+	if !ok {
+		return
+	}
+	a.clearAttempt("login:" + ip)
 	a.setSessionCookie(w, token, expires)
 	log.Printf("login succeeded: ip=%s username=%q", ip, u.Username)
-	send(w, 200, u)
+	send(w, 200, SessionBootstrap{User: u, Library: lib})
 }
 func validURL(raw string) bool {
 	if len(raw) > 4096 || strings.TrimSpace(raw) != raw {
@@ -500,7 +570,7 @@ func validateLibrary(lib Library) error {
 		}
 		ids[b.ID] = true
 		if !validURL(b.URL) || (b.Icon != "" && !validURL(b.Icon)) {
-			return errors.New("只接受不带账号密码的 HTTP/HTTPS 网址")
+			return errors.New(invalidURLMessage)
 		}
 		if urls[b.URL] {
 			return errors.New("这个完整网址已经收藏")
@@ -519,20 +589,27 @@ func validateLibrary(lib Library) error {
 	}
 	return nil
 }
-func (a *App) getLibrary(w http.ResponseWriter, r *http.Request, u User) {
+func (a *App) readLibrary(w http.ResponseWriter, r *http.Request, userID int64) (Library, bool) {
 	var data string
 	var version int64
-	if err := a.db.QueryRowContext(r.Context(), "SELECT library,version FROM users WHERE id=?", u.ID).Scan(&data, &version); err != nil {
+	if err := a.db.QueryRowContext(r.Context(), "SELECT library,version FROM users WHERE id=?", userID).Scan(&data, &version); err != nil {
 		fail(w, 500, "读取收藏失败")
-		return
+		return Library{}, false
 	}
 	var lib Library
 	if err := json.Unmarshal([]byte(data), &lib); err != nil {
 		log.Print(err)
 		fail(w, 500, "收藏数据损坏，请联系管理员恢复备份")
-		return
+		return Library{}, false
 	}
 	lib.Version = version
+	return lib, true
+}
+func (a *App) getLibrary(w http.ResponseWriter, r *http.Request, u User) {
+	lib, ok := a.readLibrary(w, r, u.ID)
+	if !ok {
+		return
+	}
 	send(w, 200, lib)
 }
 func (a *App) putLibrary(w http.ResponseWriter, r *http.Request, u User) {

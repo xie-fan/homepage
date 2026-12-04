@@ -4,11 +4,14 @@ import { DndContext, DragOverlay, MouseSensor, TouchSensor, KeyboardSensor, useS
 import { SortableContext, useSortable, rectSortingStrategy, sortableKeyboardCoordinates } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { Search, Tags, Plus, Settings2, UserRound, ChevronLeft, ChevronRight, X, Bookmark as BookmarkIcon, Pencil, Trash2, LoaderCircle, RefreshCw } from 'lucide-react';
-import { api, APIError, searchBookmarks, moveBookmark, pageSlice, type Bookmark, type Library, type User } from './logic';
+import { api, APIError, searchBookmarks, moveBookmark, pageSlice, type Bookmark, type Library, type SaveResult, type SessionBootstrap, type User } from './logic';
 import { Login, BookmarkEditor, SettingsDialog, AccountDialog, DeleteDialog } from './dialogs';
 import './styles.css';
 
 type Dialog = { type: 'add' | 'settings' | 'account' } | { type: 'edit' | 'delete'; bookmark: Bookmark };
+function shortLabel(text: string): string {
+  return text.length > 48 ? `${text.slice(0, 48)}…` : text;
+}
 function SiteIcon({ bookmark }: { bookmark: Bookmark }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [bookmark.icon]);
@@ -16,11 +19,12 @@ function SiteIcon({ bookmark }: { bookmark: Bookmark }) {
 }
 function BookmarkTile({ bookmark, disabled, edit, remove, highlighted, draggingRef }: { bookmark: Bookmark; disabled: boolean; edit: () => void; remove: () => void; highlighted: boolean; draggingRef: React.RefObject<boolean> }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: bookmark.id, disabled });
+  const label = shortLabel(bookmark.title);
   return <article ref={setNodeRef} data-bookmark-id={bookmark.id} className={`bookmark ${highlighted ? 'highlighted' : ''} ${isDragging ? 'dragging' : ''}`} style={{ transform: CSS.Transform.toString(transform), transition }}>
-    <a className="bookmark-link" href={bookmark.url} target="_blank" rel="noreferrer" title={`${bookmark.title}\n${bookmark.url}`} {...(disabled ? {} : attributes)} {...listeners} role="link" aria-roledescription={disabled ? undefined : '可排序书签'} aria-label={bookmark.title} onClick={e => { if (draggingRef.current) e.preventDefault(); }} onContextMenu={e => { if (!disabled) e.preventDefault(); }} onDragStart={e => e.preventDefault()}>
+    <a className="bookmark-link" href={bookmark.url} target="_blank" rel="noreferrer" title={`${bookmark.title}\n${bookmark.url}`} {...(disabled ? {} : attributes)} {...listeners} role="link" aria-roledescription={disabled ? undefined : '可排序书签'} onClick={e => { if (draggingRef.current) e.preventDefault(); }} onContextMenu={e => { if (!disabled) e.preventDefault(); }} onDragStart={e => e.preventDefault()}>
       <SiteIcon bookmark={bookmark} /><span className="bookmark-title">{bookmark.title}</span>
     </a>
-    <div className="bookmark-tools"><button aria-label={`编辑 ${bookmark.title}`} onClick={edit} title="编辑 / 移动"><Pencil size={13} /></button><button aria-label={`删除 ${bookmark.title}`} onClick={remove} title="删除"><Trash2 size={13} /></button></div>
+    <div className="bookmark-tools"><button aria-label={`编辑 ${label}`} onClick={edit} title="编辑 / 移动"><Pencil size={13} /></button><button aria-label={`删除 ${label}`} onClick={remove} title="删除"><Trash2 size={13} /></button></div>
   </article>;
 }
 function Edge({ direction, active }: { direction: 'previous' | 'next'; active: boolean }) {
@@ -30,8 +34,8 @@ function Edge({ direction, active }: { direction: 'previous' | 'next'; active: b
 function Empty({ filtered, add, clear }: { filtered: boolean; add: () => void; clear: () => void }) {
   return <div className="empty"><BookmarkIcon size={38} strokeWidth={1.25} /><h2>{filtered ? '还没有找到匹配的收藏' : '给常去的网站，留个位置。'}</h2><p>{filtered ? '试试更短的关键词，或取消部分标签。' : '从一个网址开始。之后直接输入，就能快速找到它。'}</p><button className={filtered ? '' : 'primary'} onClick={filtered ? clear : add}>{filtered ? '清空筛选' : <><Plus size={18} />添加第一个书签</>}</button></div>;
 }
-function Workspace({ user, signedOut }: { user: User; signedOut: () => void }) {
-  const [library, setLibrary] = useState<Library>(); const current = useRef<Library | undefined>(undefined);
+function Workspace({ user, initialLibrary, signedOut }: { user: User; initialLibrary: Library; signedOut: (notice?: string) => void }) {
+  const [library, setLibrary] = useState<Library>(initialLibrary); const current = useRef<Library>(initialLibrary);
   const [error, setError] = useState(''); const [conflict, setConflict] = useState(false); const [busy, setBusy] = useState(false); const busyRef = useRef(false);
   const [query, setQuery] = useState(''); const [inputQuery, setInputQuery] = useState(''); const composing = useRef(false); const [selected, setSelected] = useState<string[]>([]); const [tagOpen, setTagOpen] = useState(false); const [tagQuery, setTagQuery] = useState('');
   const [page, setPage] = useState(0); const [resultPage, setResultPage] = useState(0); const [dialog, setDialog] = useState<Dialog>();
@@ -42,8 +46,7 @@ function Workspace({ user, signedOut }: { user: User; signedOut: () => void }) {
   const touchStart = useRef<{ x:number; y:number; time:number } | undefined>(undefined); const visiblePageRef = useRef(0); const maxPageRef = useRef(1); const pageStartRef = useRef(0); const dragSourcePage = useRef(0); const keyboardDrag = useRef(false);
   const sensors = useSensors(useSensor(MouseSensor, { activationConstraint: { distance: 6 } }), useSensor(TouchSensor, { activationConstraint: { delay: 320, tolerance: 7 } }), useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }));
   const replace = useCallback((next: Library) => { current.current = next; setLibrary(next); }, []);
-  const reload = useCallback(async () => { setError(''); try { replace(await api<Library>('/library')); setConflict(false); } catch (err) { if (err instanceof APIError && err.status === 401) signedOut(); else setError((err as Error).message); } }, [replace, signedOut]);
-  useEffect(() => { void reload(); }, [reload]);
+  const reload = useCallback(async () => { setError(''); try { replace(await api<Library>('/library')); setConflict(false); } catch (err) { if (err instanceof APIError && err.status === 401) signedOut('登录状态已失效，请重新登录'); else setError((err as Error).message); } }, [replace, signedOut]);
   useEffect(() => { const media = matchMedia('(max-width: 700px)'); const change = () => setMobile(media.matches); media.addEventListener('change',change); return () => media.removeEventListener('change',change); }, []);
   // Refresh on returning to the page, never over a pending edit or drag.
   useEffect(() => { const refresh = () => { if (!busyRef.current && !dialog && !dragging.current && !conflict) void reload(); }; window.addEventListener('focus',refresh); return () => window.removeEventListener('focus',refresh); }, [dialog, conflict, reload]);
@@ -65,11 +68,21 @@ function Workspace({ user, signedOut }: { user: User; signedOut: () => void }) {
     window.addEventListener('keydown',input); return () => window.removeEventListener('keydown',input);
   }, [dialog]);
   useEffect(() => () => { clearTimeout(edgeTimer.current); }, []);
-  const save = async (next: Library): Promise<boolean> => {
-    if (busyRef.current || conflict) { setError('请先刷新最新收藏，再保存修改。'); return false; }
-    busyRef.current = true; setBusy(true); setError('');
-    try { replace(await api<Library>('/library','PUT',next)); return true; }
-    catch (err) { setError((err as Error).message); if (err instanceof APIError && err.status === 409) setConflict(true); if (err instanceof APIError && err.status === 401) signedOut(); return false; }
+  const save = async (next: Library, inline = false): Promise<SaveResult> => {
+    if (busyRef.current || conflict) {
+      const msg = '请先刷新最新收藏，再保存修改。';
+      if (!inline) setError(msg);
+      return { ok: false, error: msg };
+    }
+    busyRef.current = true; setBusy(true); if (!inline) setError('');
+    try { replace(await api<Library>('/library','PUT',next)); setError(''); return { ok: true }; }
+    catch (err) {
+      const msg = (err as Error).message;
+      if (err instanceof APIError && err.status === 409) { setConflict(true); setError(msg); }
+      else if (err instanceof APIError && err.status === 401) { signedOut('登录状态已失效，请重新登录'); }
+      else if (!inline) { setError(msg); }
+      return { ok: false, error: msg };
+    }
     finally { busyRef.current = false; setBusy(false); }
   };
   const bookmarks = draft || library?.bookmarks || [];
@@ -115,15 +128,14 @@ function Workspace({ user, signedOut }: { user: User; signedOut: () => void }) {
     if (!inside) { setPage(dragSourcePage.current); setDraft(undefined); draftRef.current = undefined; return; }
     if (event.over && !String(event.over.id).startsWith('edge-')) { const index = next.findIndex(b => b.id === event.over!.id); if (index >= 0) next = moveBookmark(next,String(event.active.id),index); }
     else if (visiblePageRef.current !== dragSourcePage.current) next = moveBookmark(next,String(event.active.id),pageStartRef.current);
-    if (next.some((b,i) => b.id !== old.bookmarks[i]?.id)) { setDraft(next); const ok = await save({ ...old, bookmarks:next }); if (!ok) setPage(dragSourcePage.current); }
+    if (next.some((b,i) => b.id !== old.bookmarks[i]?.id)) { setDraft(next); const res = await save({ ...old, bookmarks:next }); if (!res.ok) setPage(dragSourcePage.current); }
     setDraft(undefined); draftRef.current = undefined;
   }
-  async function saveBookmark(bookmark: Bookmark, position = 0) {
-    const old = current.current!; const existing = old.bookmarks.findIndex(b => b.id === bookmark.id);
+  async function saveBookmark(bookmark: Bookmark, position = 0): Promise<SaveResult> {
+    const old = current.current; const existing = old.bookmarks.findIndex(b => b.id === bookmark.id);
     let next = existing < 0 ? [...old.bookmarks,bookmark] : old.bookmarks.map(b => b.id === bookmark.id ? bookmark : b);
-    next = moveBookmark(next,bookmark.id,position); const ok = await save({ ...old,bookmarks:next }); if (ok) locate(bookmark.id); return ok;
+    next = moveBookmark(next,bookmark.id,position); const res = await save({ ...old,bookmarks:next }, true); if (res.ok) locate(bookmark.id); return res;
   }
-  if (!library) return <main className="loading" role="status">{error ? <><p>{error}</p><button onClick={() => void reload()}>重试</button></> : <><LoaderCircle className="spin" />正在读取收藏…</>}</main>;
   const activeBookmark = bookmarks.find(b => b.id === dragID);
   const pageNumbers = Array.from({length:pages},(_,i)=>i).filter(i => pages<=9 || i===0 || i===pages-1 || Math.abs(i-activePage)<=2);
   return <div className="app-shell">
@@ -135,27 +147,28 @@ function Workspace({ user, signedOut }: { user: User; signedOut: () => void }) {
       </div><button className="primary add-button" disabled={busy || conflict} onClick={() => setDialog({type:'add'})}><Plus size={18}/><span>添加</span></button><button className="icon-button" aria-label="布局设置" title="布局设置" disabled={busy || conflict} onClick={() => setDialog({type:'settings'})}><Settings2 size={19}/></button><button className="avatar" aria-label={`账号 ${user.username}`} title={user.username} onClick={() => setDialog({type:'account'})}><UserRound size={19}/></button></div>
     </header>
     {error && <div className="error-banner" role="alert"><span>{error}</span><button onClick={() => void reload()} disabled={busy}><RefreshCw size={15}/>刷新收藏</button><button className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}><X size={16}/></button></div>}
-    <div className="collection-meta"><span>{filtered ? `找到 ${results.length} 个收藏` : `${bookmarks.length} 个收藏`}</span>{filtered ? <button className="text-button" onClick={clearFilters}>清空筛选</button> : <span className="usage-hint">{mobile ? '长按拖动 · 左右滑动翻页' : '拖动整理 · 空格拾取，方向键移动'}</span>}<span className="save-status" role="status">{busy ? '保存中…' : ''}</span></div>
-    <DndContext sensors={sensors} collisionDetection={args => { const hit = pointerWithin(args); return hit.length ? hit : closestCenter(args); }} onDragStart={event => { dragging.current=true; setDragID(String(event.active.id)); draftRef.current=current.current!.bookmarks; setDraft(current.current!.bookmarks); dragSourcePage.current=visiblePageRef.current; keyboardDrag.current=event.activatorEvent instanceof KeyboardEvent; }} onDragMove={dragMove} onDragEnd={event => void dragEnd(event)} onDragCancel={() => { stopEdge(); setDragID(undefined); setDraft(undefined); draftRef.current=undefined; setPage(dragSourcePage.current); setTimeout(()=>{dragging.current=false;},150); }} accessibility={{ screenReaderInstructions:{draggable:'按空格拾取书签，方向键调整位置，再按空格放下，Escape 取消。也可以在编辑中设置排列位置。'}, announcements:{onDragStart:()=> '已拾取书签',onDragEnd:()=> '书签已放下',onDragCancel:()=> '已取消移动',onDragOver:()=>undefined,onDragMove:()=>undefined} }}>
+    <div className="collection-meta"><span>{filtered ? `找到 ${results.length} 个收藏` : `${bookmarks.length} 个收藏`}</span>{filtered ? <button className="text-button" onClick={clearFilters}>{selected.length ? '清空筛选' : '清空搜索'}</button> : bookmarks.length > 1 ? <span className="usage-hint">{mobile ? '长按拖动 · 左右滑动翻页' : '拖动整理 · 空格拾取，方向键移动'}</span> : null}<span className="save-status" role="status">{busy ? '保存中…' : ''}</span></div>
+    <DndContext sensors={sensors} collisionDetection={args => { const hit = pointerWithin(args); return hit.length ? hit : closestCenter(args); }} onDragStart={event => { dragging.current=true; setDragID(String(event.active.id)); draftRef.current=current.current.bookmarks; setDraft(current.current.bookmarks); dragSourcePage.current=visiblePageRef.current; keyboardDrag.current=event.activatorEvent instanceof KeyboardEvent; }} onDragMove={dragMove} onDragEnd={event => void dragEnd(event)} onDragCancel={() => { stopEdge(); setDragID(undefined); setDraft(undefined); draftRef.current=undefined; setPage(dragSourcePage.current); setTimeout(()=>{dragging.current=false;},150); }} accessibility={{ screenReaderInstructions:{draggable:'按空格拾取书签，方向键调整位置，再按空格放下，Escape 取消。也可以在编辑中设置排列位置。'}, announcements:{onDragStart:()=> '已拾取书签',onDragEnd:()=> '书签已放下',onDragCancel:()=> '已取消移动',onDragOver:()=>undefined,onDragMove:()=>undefined} }}>
       <main ref={surface} className={`collection ${dragID ? 'is-dragging' : ''}`} aria-label={filtered ? '搜索结果' : '书签网格'} onTouchStart={e => { if (e.touches.length===1) touchStart.current={x:e.touches[0].clientX,y:e.touches[0].clientY,time:Date.now()}; }} onTouchEnd={e => { const start=touchStart.current;touchStart.current=undefined;if (!start || dragging.current || Date.now()-start.time>700) return;const dx=e.changedTouches[0].clientX-start.x;const dy=e.changedTouches[0].clientY-start.y;if(Math.abs(dx)>65&&Math.abs(dx)>Math.abs(dy)*1.5)changePage(activePage+(dx<0?1:-1)); }} onWheel={e => { if (dragging.current||dialog||Math.abs(e.deltaX)<40||Math.abs(e.deltaX)<=Math.abs(e.deltaY))return;const now=Date.now();if(now-(surface.current?.dataset.wheelTime?Number(surface.current.dataset.wheelTime):0)>450){surface.current!.dataset.wheelTime=String(now);changePage(activePage+(e.deltaX>0?1:-1));} }}>
         <Edge direction="previous" active={!!dragID&&activePage>0}/><Edge direction="next" active={!!dragID&&activePage<pages-1}/>
         {visible.length ? <SortableContext items={visible.map(b=>b.id)} strategy={rectSortingStrategy}><div className="bookmark-grid" style={{'--columns':grid.columns,'--rows':grid.rows} as CSSProperties}>{visible.map(bookmark => <BookmarkTile key={bookmark.id} bookmark={bookmark} disabled={filtered||busy||conflict} edit={()=>setDialog({type:'edit',bookmark})} remove={()=>setDialog({type:'delete',bookmark})} highlighted={bookmark.id===highlight} draggingRef={dragging}/>)}</div></SortableContext> : <Empty filtered={filtered} add={()=>setDialog({type:'add'})} clear={clearFilters}/>}
       </main><DragOverlay dropAnimation={null}>{activeBookmark ? <div className="drag-preview"><SiteIcon bookmark={activeBookmark}/><span>{activeBookmark.title}</span></div> : null}</DragOverlay>
     </DndContext>
-    <footer className="bottom-bar"><span className="footer-note">属于你的互联网一角</span><nav className="pagination" aria-label="收藏分页"><button className="icon-button" disabled={activePage===0||!!dragID} aria-label="上一页" onClick={()=>changePage(activePage-1)}><ChevronLeft size={20}/></button><div className="page-dots">{pageNumbers.map((number,i)=><span key={number}>{i>0&&number-pageNumbers[i-1]>1?<span className="ellipsis">…</span>:null}<button className={`page-dot ${activePage===number?'active':''}`} aria-label={`第 ${number+1} 页`} aria-current={activePage===number?'page':undefined} disabled={!!dragID} onClick={()=>changePage(number)}/></span>)}</div><button className="icon-button" disabled={activePage===pages-1||!!dragID} aria-label="下一页" onClick={()=>changePage(activePage+1)}><ChevronRight size={20}/></button></nav><span className="page-count" aria-live="polite">{activePage+1} / {pages}</span></footer>
+    <footer className="bottom-bar"><span className="footer-note">属于你的互联网一角</span>{items.length > 0 ? <><nav className="pagination" aria-label="收藏分页"><button className="icon-button" disabled={activePage===0||!!dragID} aria-label="上一页" onClick={()=>changePage(activePage-1)}><ChevronLeft size={20}/></button><div className="page-dots">{pageNumbers.map((number,i)=><span key={number}>{i>0&&number-pageNumbers[i-1]>1?<span className="ellipsis">…</span>:null}<button className={`page-dot ${activePage===number?'active':''}`} aria-label={`第 ${number+1} 页`} aria-current={activePage===number?'page':undefined} disabled={!!dragID} onClick={()=>changePage(number)}/></span>)}</div><button className="icon-button" disabled={activePage===pages-1||!!dragID} aria-label="下一页" onClick={()=>changePage(activePage+1)}><ChevronRight size={20}/></button></nav><span className="page-count" aria-live="polite">{activePage+1} / {pages}</span></> : null}</footer>
     {dialog?.type==='add'||dialog?.type==='edit'?<BookmarkEditor bookmark={dialog.type==='edit'?dialog.bookmark:undefined} library={library} close={()=>setDialog(undefined)} save={saveBookmark} locate={locate}/>:null}
-    {dialog?.type==='delete'?<DeleteDialog bookmark={dialog.bookmark} close={()=>setDialog(undefined)} remove={()=>save({...current.current!,bookmarks:current.current!.bookmarks.filter(b=>b.id!==dialog.bookmark.id)})}/>:null}
-    {dialog?.type==='settings'?<SettingsDialog settings={library.settings} close={()=>setDialog(undefined)} save={async settings=>{const ok=await save({...current.current!,settings});if(ok){setPage(0);setResultPage(0);}return ok;}}/>:null}
+    {dialog?.type==='delete'?<DeleteDialog bookmark={dialog.bookmark} close={()=>setDialog(undefined)} remove={()=>save({...current.current,bookmarks:current.current.bookmarks.filter(b=>b.id!==dialog.bookmark.id)}, true)}/>:null}
+    {dialog?.type==='settings'?<SettingsDialog settings={library.settings} close={()=>setDialog(undefined)} save={async settings=>{const res=await save({...current.current,settings}, true);if(res.ok){setPage(0);setResultPage(0);}return res;}}/>:null}
     {dialog?.type==='account'?<AccountDialog user={user} close={()=>setDialog(undefined)} signedOut={signedOut}/>:null}
   </div>;
 }
 function App() {
-  const [user,setUser] = useState<User>(); const [loading,setLoading] = useState(true);const [error,setError]=useState('');
-  const load = useCallback(async()=>{setError('');try{setUser(await api<User>('/me'));}catch(err){if(!(err instanceof APIError&&err.status===401))setError((err as Error).message);}finally{setLoading(false);}},[]);
+  const [session,setSession] = useState<SessionBootstrap>(); const [loading,setLoading] = useState(true); const [error,setError]=useState(''); const [loginNotice,setLoginNotice]=useState('');
+  const load = useCallback(async()=>{setError('');try{setSession(await api<SessionBootstrap>('/bootstrap'));}catch(err){if(!(err instanceof APIError&&err.status===401))setError((err as Error).message);}finally{setLoading(false);}},[]);
   useEffect(()=>{void load();},[load]);
-  const signedOut=useCallback(()=>setUser(undefined),[]);
+  const signedOut=useCallback((notice = '')=>{setLoginNotice(notice);setSession(undefined);},[]);
+  const loggedIn=useCallback((next: SessionBootstrap)=>{setLoginNotice('');setSession(next);},[]);
   if(loading)return <main className="loading"><LoaderCircle className="spin"/>正在打开收藏…</main>;
   if(error)return <main className="loading" role="alert"><p>{error}</p><button onClick={()=>void load()}>重新连接</button></main>;
-  return user?<Workspace key={user.id} user={user} signedOut={signedOut}/>:<Login loggedIn={setUser}/>;
+  return session?<Workspace key={session.id} user={session} initialLibrary={session.library} signedOut={signedOut}/>:<Login loggedIn={loggedIn} notice={loginNotice}/>;
 }
 createRoot(document.getElementById('root')!).render(<App/>);
