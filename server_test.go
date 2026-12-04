@@ -296,3 +296,96 @@ func TestSlidingSessionRenewal(t *testing.T) {
 		t.Fatalf("logout should only emit a single deletion cookie, got %+v", logoutCookies)
 	}
 }
+
+func TestLayoutValidationAndLegacyCompatibility(t *testing.T) {
+	lib := initialLibrary()
+	lib.Settings.Layout = &LayoutNode{
+		Type:      "split",
+		ID:        "split-root",
+		Direction: "horizontal",
+		Sizes:     []float64{35, 65},
+		Children: []LayoutNode{
+			{Type: "pane", ID: "left", Title: "常用", Columns: 3},
+			{Type: "pane", ID: "right", Title: "开发"},
+		},
+	}
+	lib.Bookmarks = []Bookmark{
+		{ID: "bookmark-left-1", URL: "https://example.com/1", Title: "One", Tags: []string{}, RegionID: "left"},
+		{ID: "bookmark-right-1", URL: "https://example.com/2", Title: "Two", Tags: []string{}, RegionID: "right"},
+	}
+	if err := validateLibrary(lib); err != nil {
+		t.Fatalf("valid split layout rejected: %v", err)
+	}
+	// Unknown bookmark region rejected when layout is present.
+	badRegion := lib
+	badRegion.Bookmarks = []Bookmark{{ID: "bookmark-bad-1", URL: "https://example.com/3", Title: "Bad", Tags: []string{}, RegionID: "missing"}}
+	if err := validateLibrary(badRegion); err == nil {
+		t.Fatal("unknown bookmark region accepted")
+	}
+	// Split sizes must sum to ~100.
+	badSum := initialLibrary()
+	badSum.Settings.Layout = &LayoutNode{
+		Type:      "split",
+		ID:        "root",
+		Direction: "vertical",
+		Sizes:     []float64{40, 40},
+		Children: []LayoutNode{
+			{Type: "pane", ID: "top"},
+			{Type: "pane", ID: "bottom"},
+		},
+	}
+	if err := validateLibrary(badSum); err == nil {
+		t.Fatal("bad split ratio sum accepted")
+	}
+	// Duplicate node IDs rejected.
+	dupID := initialLibrary()
+	dupID.Settings.Layout = &LayoutNode{
+		Type:      "split",
+		ID:        "dup",
+		Direction: "horizontal",
+		Sizes:     []float64{50, 50},
+		Children: []LayoutNode{
+			{Type: "pane", ID: "same"},
+			{Type: "pane", ID: "same"},
+		},
+	}
+	if err := validateLibrary(dupID); err == nil {
+		t.Fatal("duplicate layout ID accepted")
+	}
+	// Max 12 regions enforced.
+	tooManyChildren := make([]LayoutNode, maxLayoutRegions+1)
+	tooManySizes := make([]float64, maxLayoutRegions+1)
+	for i := range tooManyChildren {
+		tooManyChildren[i] = LayoutNode{Type: "pane", ID: strings.Repeat("p", i+1)}
+		tooManySizes[i] = 100.0 / float64(len(tooManyChildren))
+	}
+	tooMany := initialLibrary()
+	tooMany.Settings.Layout = &LayoutNode{Type: "split", ID: "root", Direction: "horizontal", Sizes: tooManySizes, Children: tooManyChildren}
+	if err := validateLibrary(tooMany); err == nil {
+		t.Fatal("layout exceeding max regions accepted")
+	}
+	// Invalid pane columns rejected.
+	badCols := initialLibrary()
+	badCols.Settings.Layout = &LayoutNode{Type: "pane", ID: "main", Columns: 1}
+	if err := validateLibrary(badCols); err == nil {
+		t.Fatal("invalid pane columns accepted")
+	}
+	// Legacy payload without layout or regionId remains valid and omits zero fields.
+	var legacy Library
+	if err := json.Unmarshal([]byte(`{"version":2,"bookmarks":[{"id":"bookmark-legacy-1","url":"https://example.com","title":"Legacy","icon":"","tags":[]}],"settings":{"desktop":{"columns":8,"rows":4},"mobile":{"columns":4,"rows":5}}}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Settings.Layout != nil || legacy.Bookmarks[0].RegionID != "" {
+		t.Fatalf("unexpected legacy defaults: %+v", legacy)
+	}
+	if err := validateLibrary(legacy); err != nil {
+		t.Fatalf("legacy library rejected: %v", err)
+	}
+	raw, err := json.Marshal(lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"columns":0`) {
+		t.Fatalf("zero columns should be omitted: %s", raw)
+	}
+}

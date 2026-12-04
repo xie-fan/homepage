@@ -1,10 +1,66 @@
-export type Bookmark = { id: string; url: string; title: string; icon: string; tags: string[] };
+export type Bookmark = {
+  id: string;
+  url: string;
+  title: string;
+  icon: string;
+  tags: string[];
+  regionId?: string;
+};
 export type Grid = { columns: number; rows: number };
-export type Settings = { desktop: Grid; mobile: Grid };
+export type SplitDirection = 'horizontal' | 'vertical';
+export type PaneNode = {
+  type: 'pane';
+  id: string;
+  title?: string;
+  columns?: number;
+};
+export type SplitNode = {
+  type: 'split';
+  id: string;
+  direction: SplitDirection;
+  sizes: number[];
+  children: LayoutNode[];
+};
+export type LayoutNode = PaneNode | SplitNode;
+export type Settings = { desktop: Grid; mobile: Grid; layout?: LayoutNode };
 export type Library = { version: number; bookmarks: Bookmark[]; settings: Settings };
 export type User = { id: number; username: string; admin: boolean };
 export type SessionBootstrap = User & { library: Library };
 export type SaveResult = { ok: boolean; error?: string };
+
+export const DEFAULT_REGION_ID = 'main';
+export const MAX_LAYOUT_REGIONS = 12;
+export const MAX_LAYOUT_DEPTH = 6;
+export const MIN_SPLIT_SIZE = 12;
+const HARD_MIN_SPLIT_SIZE = 5;
+
+export type PresetId =
+  | 'single'
+  | 'cols-2'
+  | 'sidebar-left'
+  | 'rows-2'
+  | 'cols-3'
+  | 'left-1-right-2'
+  | 'top-1-bottom-2'
+  | 'grid-2x2';
+
+export type LayoutPreset = {
+  id: PresetId;
+  label: string;
+  description: string;
+  paneCount: number;
+};
+
+export const LAYOUT_PRESETS: LayoutPreset[] = [
+  { id: 'single', label: '单区', description: '整屏单区域', paneCount: 1 },
+  { id: 'cols-2', label: '左右', description: '左右等宽两栏', paneCount: 2 },
+  { id: 'sidebar-left', label: '左窄右宽', description: '30% / 70% 两栏', paneCount: 2 },
+  { id: 'rows-2', label: '上下', description: '上下等高两区', paneCount: 2 },
+  { id: 'cols-3', label: '三栏', description: '左右等宽三栏', paneCount: 3 },
+  { id: 'left-1-right-2', label: '左一右二', description: '左主栏 + 右上下', paneCount: 3 },
+  { id: 'top-1-bottom-2', label: '上一下二', description: '上通栏 + 下左右', paneCount: 3 },
+  { id: 'grid-2x2', label: '四宫格', description: '2 × 2 四个区域', paneCount: 4 },
+];
 
 const utf8Encoder = new TextEncoder();
 export function utf8Length(value: string): number {
@@ -15,28 +71,52 @@ export function normalizeURL(input: string): string {
   let raw = input.trim();
   if (!/^[a-z][a-z\d+.-]*:/i.test(raw)) raw = `https://${raw}`;
   const url = new URL(raw);
-  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) throw new Error('请输入不含账号密码的 HTTP/HTTPS 网址');
+  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) {
+    throw new Error('请输入不含账号密码的 HTTP/HTTPS 网址');
+  }
   // Keep path, query and fragment exactly as entered; do not merge distinct bookmarks.
   return raw;
 }
+
 export function searchBookmarks(bookmarks: Bookmark[], query: string, selected: string[]): Bookmark[] {
   const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  return bookmarks.map((bookmark, index) => {
-    if (selected.length && !bookmark.tags.some(tag => selected.includes(tag))) return { bookmark, index, score: -1 };
-    let host = ''; try { host = new URL(bookmark.url).hostname; } catch { /* server rejects malformed URLs */ }
-    const fields = [[bookmark.title], bookmark.tags, [host], [bookmark.url]].map(group => group.map(value => value.toLocaleLowerCase()));
-    let score = 0;
-    for (const term of terms) {
-      let best = 0;
-      fields.forEach((group, i) => group.forEach(field => {
-        if (field.includes(term)) best = Math.max(best, (4 - i) * 100 + (field === term ? 30 : field.startsWith(term) ? 20 : 10));
-      }));
-      if (!best) return { bookmark, index, score: -1 };
-      score += best;
-    }
-    return { bookmark, index, score };
-  }).filter(item => item.score >= 0).sort((a,b) => b.score - a.score || a.index - b.index).map(item => item.bookmark);
+  return bookmarks
+    .map((bookmark, index) => {
+      if (selected.length && !bookmark.tags.some(tag => selected.includes(tag))) {
+        return { bookmark, index, score: -1 };
+      }
+      let host = '';
+      try {
+        host = new URL(bookmark.url).hostname;
+      } catch {
+        /* server rejects malformed URLs */
+      }
+      const fields = [[bookmark.title], bookmark.tags, [host], [bookmark.url]].map(group =>
+        group.map(value => value.toLocaleLowerCase()),
+      );
+      let score = 0;
+      for (const term of terms) {
+        let best = 0;
+        fields.forEach((group, i) =>
+          group.forEach(field => {
+            if (field.includes(term)) {
+              best = Math.max(
+                best,
+                (4 - i) * 100 + (field === term ? 30 : field.startsWith(term) ? 20 : 10),
+              );
+            }
+          }),
+        );
+        if (!best) return { bookmark, index, score: -1 };
+        score += best;
+      }
+      return { bookmark, index, score };
+    })
+    .filter(item => item.score >= 0)
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map(item => item.bookmark);
 }
+
 export function moveBookmark(bookmarks: Bookmark[], id: string, targetIndex: number): Bookmark[] {
   const index = bookmarks.findIndex(bookmark => bookmark.id === id);
   if (index < 0) return bookmarks;
@@ -45,16 +125,574 @@ export function moveBookmark(bookmarks: Bookmark[], id: string, targetIndex: num
   next.splice(Math.max(0, Math.min(targetIndex, next.length)), 0, item);
   return next;
 }
-export function pageSlice<T>(items: T[], page: number, grid: Grid): T[] {
-  const size = grid.columns * grid.rows;
-  return items.slice(page * size, (page + 1) * size);
+
+export function defaultLayout(): PaneNode {
+  return { type: 'pane', id: DEFAULT_REGION_ID };
 }
+
+export function getLayout(settings?: Settings): LayoutNode {
+  return settings?.layout ? settings.layout : defaultLayout();
+}
+
+export function cloneLayout(node: LayoutNode): LayoutNode {
+  if (node.type === 'pane') return { ...node };
+  return {
+    ...node,
+    sizes: [...node.sizes],
+    children: node.children.map(cloneLayout),
+  };
+}
+
+export function collectPanes(node: LayoutNode): PaneNode[] {
+  if (node.type === 'pane') return [node];
+  return node.children.flatMap(collectPanes);
+}
+
+export function paneDisplayName(pane: PaneNode, index: number): string {
+  const trimmed = pane.title?.trim();
+  return trimmed || `区域 ${index + 1}`;
+}
+
+export function roundSizes(sizes: number[]): number[] {
+  if (!sizes.length) return [];
+  const total = sizes.reduce((acc, s) => acc + s, 0);
+  if (total <= 0) return equalSizes(sizes.length);
+  const rounded = sizes.map(s => Math.round(((s * 100) / total) * 100) / 100);
+  const diff = Math.round((100 - rounded.reduce((acc, s) => acc + s, 0)) * 100) / 100;
+  if (diff !== 0) {
+    let maxIdx = 0;
+    for (let i = 1; i < rounded.length; i++) {
+      if (rounded[i] > rounded[maxIdx]) maxIdx = i;
+    }
+    rounded[maxIdx] = Math.round((rounded[maxIdx] + diff) * 100) / 100;
+  }
+  return rounded;
+}
+
+export function equalSizes(count: number): number[] {
+  if (count <= 0) return [];
+  return roundSizes(Array.from({ length: count }, () => 100 / count));
+}
+
+export function normalizeLayout(node: LayoutNode): LayoutNode {
+  if (node.type === 'pane') {
+    const out: PaneNode = { type: 'pane', id: node.id };
+    if (node.title !== undefined && node.title !== '') out.title = node.title;
+    if (node.columns && node.columns >= 2 && node.columns <= 12) out.columns = node.columns;
+    return out;
+  }
+  const normalizedChildren: LayoutNode[] = [];
+  const normalizedSizes: number[] = [];
+  const baseSizes =
+    node.sizes.length === node.children.length ? roundSizes(node.sizes) : equalSizes(node.children.length);
+  for (let i = 0; i < node.children.length; i++) {
+    const child = normalizeLayout(node.children[i]);
+    const share = baseSizes[i];
+    if (child.type === 'split' && child.direction === node.direction) {
+      for (let j = 0; j < child.children.length; j++) {
+        normalizedChildren.push(child.children[j]);
+        normalizedSizes.push((share * child.sizes[j]) / 100);
+      }
+    } else {
+      normalizedChildren.push(child);
+      normalizedSizes.push(share);
+    }
+  }
+  if (normalizedChildren.length === 1) return normalizedChildren[0];
+  return {
+    type: 'split',
+    id: node.id,
+    direction: node.direction,
+    sizes: roundSizes(normalizedSizes),
+    children: normalizedChildren,
+  };
+}
+
+export function cleanLayoutForSave(node: LayoutNode): LayoutNode {
+  const normalized = normalizeLayout(node);
+  const clean = (item: LayoutNode): LayoutNode => {
+    if (item.type === 'pane') {
+      const out: PaneNode = { type: 'pane', id: item.id };
+      const title = item.title?.trim();
+      if (title) out.title = title;
+      if (item.columns && item.columns >= 2 && item.columns <= 12) out.columns = item.columns;
+      return out;
+    }
+    return {
+      type: 'split',
+      id: item.id,
+      direction: item.direction,
+      sizes: roundSizes(item.sizes),
+      children: item.children.map(clean),
+    };
+  };
+  return clean(normalized);
+}
+
+function findPaneContext(
+  node: LayoutNode,
+  paneId: string,
+  depth = 1,
+  parentDirection?: SplitDirection,
+): { depth: number; parentDirection?: SplitDirection } | null {
+  if (node.type === 'pane') {
+    return node.id === paneId ? { depth, parentDirection } : null;
+  }
+  for (const child of node.children) {
+    const found = findPaneContext(child, paneId, depth + 1, node.direction);
+    if (found) return found;
+  }
+  return null;
+}
+
+export function canSplitPane(root: LayoutNode, paneId: string, direction: SplitDirection): boolean {
+  if (collectPanes(root).length >= MAX_LAYOUT_REGIONS) return false;
+  const ctx = findPaneContext(root, paneId);
+  if (!ctx) return false;
+  if (ctx.parentDirection === direction) return true;
+  return ctx.depth + 1 <= MAX_LAYOUT_DEPTH;
+}
+
+function defaultId(): string {
+  return `r-${crypto.randomUUID().slice(0, 8)}`;
+}
+
+export function splitPane(
+  root: LayoutNode,
+  paneId: string,
+  direction: SplitDirection,
+  makeId: () => string = defaultId,
+  newTitle = '',
+): { layout: LayoutNode; createdId?: string } {
+  if (!canSplitPane(root, paneId, direction)) return { layout: root };
+  const newPane: PaneNode = { type: 'pane', id: makeId(), ...(newTitle ? { title: newTitle } : {}) };
+  let created = false;
+  const visit = (node: LayoutNode): LayoutNode => {
+    if (node.type === 'pane') {
+      if (node.id !== paneId) return node;
+      created = true;
+      return {
+        type: 'split',
+        id: makeId(),
+        direction,
+        sizes: [50, 50],
+        children: [node, newPane],
+      };
+    }
+    if (node.direction === direction) {
+      const idx = node.children.findIndex(child => child.type === 'pane' && child.id === paneId);
+      if (idx >= 0) {
+        created = true;
+        const share = node.sizes[idx];
+        const half = share / 2;
+        const nextChildren = [...node.children];
+        nextChildren.splice(idx + 1, 0, newPane);
+        const nextSizes = [...node.sizes];
+        nextSizes.splice(idx, 1, half, share - half);
+        // Ensure every sibling satisfies the backend minimum split size.
+        const safeSizes = nextSizes.some(s => s < HARD_MIN_SPLIT_SIZE)
+          ? equalSizes(nextChildren.length)
+          : roundSizes(nextSizes);
+        return { ...node, children: nextChildren, sizes: safeSizes };
+      }
+    }
+    return { ...node, children: node.children.map(visit) };
+  };
+  const next = normalizeLayout(visit(root));
+  return created ? { layout: next, createdId: newPane.id } : { layout: root };
+}
+
+function lastPaneId(node: LayoutNode): string {
+  if (node.type === 'pane') return node.id;
+  return lastPaneId(node.children[node.children.length - 1]);
+}
+
+function firstPaneId(node: LayoutNode): string {
+  if (node.type === 'pane') return node.id;
+  return firstPaneId(node.children[0]);
+}
+
+export function removePane(
+  root: LayoutNode,
+  paneId: string,
+): { layout: LayoutNode; fallbackId: string } | null {
+  const panes = collectPanes(root);
+  if (panes.length <= 1 || !panes.some(p => p.id === paneId)) return null;
+  let fallbackId = '';
+  const visit = (node: LayoutNode): LayoutNode | null => {
+    if (node.type === 'pane') return node.id === paneId ? null : node;
+    const directIdx = node.children.findIndex(c => c.type === 'pane' && c.id === paneId);
+    if (directIdx >= 0) {
+      const neighborIdx = directIdx > 0 ? directIdx - 1 : 1;
+      fallbackId =
+        directIdx > 0 ? lastPaneId(node.children[neighborIdx]) : firstPaneId(node.children[neighborIdx]);
+      const nextChildren = node.children.filter((_, i) => i !== directIdx);
+      const nextSizes = [...node.sizes];
+      const removedShare = nextSizes.splice(directIdx, 1)[0];
+      const targetSizeIdx = directIdx > 0 ? directIdx - 1 : 0;
+      nextSizes[targetSizeIdx] += removedShare;
+      if (nextChildren.length === 1) return nextChildren[0];
+      return { ...node, children: nextChildren, sizes: roundSizes(nextSizes) };
+    }
+    const nextChildren: LayoutNode[] = [];
+    const nextSizes: number[] = [];
+    for (let i = 0; i < node.children.length; i++) {
+      const updated = visit(node.children[i]);
+      if (updated) {
+        nextChildren.push(updated);
+        nextSizes.push(node.sizes[i]);
+      }
+    }
+    if (nextChildren.length === 0) return null;
+    if (nextChildren.length === 1) return nextChildren[0];
+    return { ...node, children: nextChildren, sizes: roundSizes(nextSizes) };
+  };
+  const nextRaw = visit(root);
+  if (!nextRaw) return null;
+  const layout = normalizeLayout(nextRaw);
+  const remaining = collectPanes(layout);
+  if (!fallbackId || !remaining.some(p => p.id === fallbackId)) {
+    fallbackId = remaining[0].id;
+  }
+  return { layout, fallbackId };
+}
+
+export function updatePane(
+  root: LayoutNode,
+  paneId: string,
+  patch: Partial<Pick<PaneNode, 'title' | 'columns'>>,
+): LayoutNode {
+  if (root.type === 'pane') {
+    if (root.id !== paneId) return root;
+    const next: PaneNode = { ...root };
+    if ('title' in patch) {
+      if (patch.title === undefined || patch.title === '') delete next.title;
+      else next.title = patch.title;
+    }
+    if ('columns' in patch) {
+      if (!patch.columns || patch.columns < 2 || patch.columns > 12) delete next.columns;
+      else next.columns = patch.columns;
+    }
+    return next;
+  }
+  return { ...root, children: root.children.map(child => updatePane(child, paneId, patch)) };
+}
+
+export function resizeSplitPair(
+  root: LayoutNode,
+  splitId: string,
+  index: number,
+  desiredFirst: number,
+  snap = false,
+): LayoutNode {
+  if (root.type === 'pane') return root;
+  if (root.id === splitId && index >= 0 && index < root.sizes.length - 1) {
+    const combined = root.sizes[index] + root.sizes[index + 1];
+    const minEach =
+      combined >= MIN_SPLIT_SIZE * 2
+        ? MIN_SPLIT_SIZE
+        : Math.max(HARD_MIN_SPLIT_SIZE, Math.floor((combined / 2) * 100) / 100);
+    let first = Math.max(minEach, Math.min(desiredFirst, combined - minEach));
+    if (snap) {
+      const targets =
+        root.sizes.length === 2
+          ? [25, 33.33, 50, 66.67, 75]
+          : [combined / 2, 25, 33.33, 50, 66.67, 75];
+      for (const target of targets) {
+        if (target >= minEach && target <= combined - minEach && Math.abs(first - target) <= 1.5) {
+          first = target;
+          break;
+        }
+      }
+    }
+    const nextSizes = [...root.sizes];
+    nextSizes[index] = first;
+    nextSizes[index + 1] = combined - first;
+    return { ...root, sizes: roundSizes(nextSizes) };
+  }
+  return {
+    ...root,
+    children: root.children.map(child => resizeSplitPair(child, splitId, index, desiredFirst, snap)),
+  };
+}
+
+export function equalizeSplitPair(root: LayoutNode, splitId: string, index: number): LayoutNode {
+  if (root.type === 'pane') return root;
+  if (root.id === splitId && index >= 0 && index < root.sizes.length - 1) {
+    const combined = root.sizes[index] + root.sizes[index + 1];
+    return resizeSplitPair(root, splitId, index, combined / 2, false);
+  }
+  return { ...root, children: root.children.map(child => equalizeSplitPair(child, splitId, index)) };
+}
+
+export function equalizeAllSplits(root: LayoutNode): LayoutNode {
+  if (root.type === 'pane') return root;
+  return {
+    ...root,
+    sizes: equalSizes(root.children.length),
+    children: root.children.map(equalizeAllSplits),
+  };
+}
+
+export function swapPanes(root: LayoutNode, aId: string, bId: string): LayoutNode {
+  if (aId === bId) return root;
+  const panes = collectPanes(root);
+  const paneA = panes.find(p => p.id === aId);
+  const paneB = panes.find(p => p.id === bId);
+  if (!paneA || !paneB) return root;
+  const visit = (node: LayoutNode): LayoutNode => {
+    if (node.type === 'pane') {
+      if (node.id === aId) return { ...paneB };
+      if (node.id === bId) return { ...paneA };
+      return node;
+    }
+    return { ...node, children: node.children.map(visit) };
+  };
+  return visit(root);
+}
+
+export function applyLayoutPreset(
+  presetId: PresetId,
+  currentLayout: LayoutNode,
+  preservedPanes: PaneNode[] = [],
+  makeId: () => string = defaultId,
+): LayoutNode {
+  const existing = collectPanes(currentLayout);
+  const pool: PaneNode[] = [...existing];
+  const seen = new Set(pool.map(p => p.id));
+  for (const pane of preservedPanes) {
+    if (!seen.has(pane.id)) {
+      pool.push(pane);
+      seen.add(pane.id);
+    }
+  }
+  const slot = (idx: number): PaneNode => {
+    const reused = pool[idx];
+    if (reused) return { ...reused };
+    const id = idx === 0 && !seen.has(DEFAULT_REGION_ID) ? DEFAULT_REGION_ID : makeId();
+    seen.add(id);
+    return { type: 'pane', id };
+  };
+  const split = (direction: SplitDirection, sizes: number[], children: LayoutNode[]): SplitNode => {
+    let id = makeId();
+    while (seen.has(id)) id = makeId();
+    seen.add(id);
+    return { type: 'split', id, direction, sizes: roundSizes(sizes), children };
+  };
+  switch (presetId) {
+    case 'single':
+      return slot(0);
+    case 'cols-2':
+      return split('horizontal', [50, 50], [slot(0), slot(1)]);
+    case 'sidebar-left':
+      return split('horizontal', [30, 70], [slot(0), slot(1)]);
+    case 'rows-2':
+      return split('vertical', [50, 50], [slot(0), slot(1)]);
+    case 'cols-3':
+      return split('horizontal', [33.33, 33.33, 33.34], [slot(0), slot(1), slot(2)]);
+    case 'left-1-right-2':
+      return split('horizontal', [38, 62], [slot(0), split('vertical', [50, 50], [slot(1), slot(2)])]);
+    case 'top-1-bottom-2':
+      return split('vertical', [38, 62], [slot(0), split('horizontal', [50, 50], [slot(1), slot(2)])]);
+    case 'grid-2x2':
+      return split('vertical', [50, 50], [
+        split('horizontal', [50, 50], [slot(0), slot(1)]),
+        split('horizontal', [50, 50], [slot(2), slot(3)]),
+      ]);
+  }
+}
+
+function approxSizes(actual: number[], expected: number[], tol = 2): boolean {
+  return actual.length === expected.length && actual.every((v, i) => Math.abs(v - expected[i]) <= tol);
+}
+
+export function detectPresetId(layout: LayoutNode): PresetId | 'custom' {
+  if (layout.type === 'pane') return 'single';
+  const [c0, c1, c2] = layout.children;
+  if (layout.direction === 'horizontal' && layout.children.length === 2 && c0.type === 'pane' && c1.type === 'pane') {
+    if (approxSizes(layout.sizes, [50, 50])) return 'cols-2';
+    if (approxSizes(layout.sizes, [30, 70])) return 'sidebar-left';
+  }
+  if (layout.direction === 'vertical' && layout.children.length === 2 && c0.type === 'pane' && c1.type === 'pane') {
+    if (approxSizes(layout.sizes, [50, 50])) return 'rows-2';
+  }
+  if (
+    layout.direction === 'horizontal' &&
+    layout.children.length === 3 &&
+    c0.type === 'pane' &&
+    c1.type === 'pane' &&
+    c2.type === 'pane' &&
+    approxSizes(layout.sizes, [33.33, 33.33, 33.34])
+  ) {
+    return 'cols-3';
+  }
+  if (
+    layout.direction === 'horizontal' &&
+    layout.children.length === 2 &&
+    c0.type === 'pane' &&
+    c1.type === 'split' &&
+    c1.direction === 'vertical' &&
+    c1.children.length === 2 &&
+    c1.children.every(c => c.type === 'pane') &&
+    approxSizes(layout.sizes, [38, 62]) &&
+    approxSizes(c1.sizes, [50, 50])
+  ) {
+    return 'left-1-right-2';
+  }
+  if (
+    layout.direction === 'vertical' &&
+    layout.children.length === 2 &&
+    c0.type === 'pane' &&
+    c1.type === 'split' &&
+    c1.direction === 'horizontal' &&
+    c1.children.length === 2 &&
+    c1.children.every(c => c.type === 'pane') &&
+    approxSizes(layout.sizes, [38, 62]) &&
+    approxSizes(c1.sizes, [50, 50])
+  ) {
+    return 'top-1-bottom-2';
+  }
+  if (
+    layout.direction === 'vertical' &&
+    layout.children.length === 2 &&
+    c0.type === 'split' &&
+    c1.type === 'split' &&
+    c0.direction === 'horizontal' &&
+    c1.direction === 'horizontal' &&
+    c0.children.length === 2 &&
+    c1.children.length === 2 &&
+    c0.children.every(c => c.type === 'pane') &&
+    c1.children.every(c => c.type === 'pane') &&
+    approxSizes(layout.sizes, [50, 50]) &&
+    approxSizes(c0.sizes, [50, 50]) &&
+    approxSizes(c1.sizes, [50, 50])
+  ) {
+    return 'grid-2x2';
+  }
+  return 'custom';
+}
+
+export function resolveRegionId(bookmark: Bookmark, panes: PaneNode[]): string {
+  const fallback = panes[0]?.id || DEFAULT_REGION_ID;
+  if (!bookmark.regionId) return fallback;
+  return panes.some(p => p.id === bookmark.regionId) ? bookmark.regionId : fallback;
+}
+
+export function groupBookmarksByRegion(bookmarks: Bookmark[], panes: PaneNode[]): Map<string, Bookmark[]> {
+  const map = new Map<string, Bookmark[]>();
+  for (const pane of panes) map.set(pane.id, []);
+  const fallback = panes[0]?.id;
+  if (!fallback) return map;
+  for (const bookmark of bookmarks) {
+    const id = bookmark.regionId && map.has(bookmark.regionId) ? bookmark.regionId : fallback;
+    map.get(id)!.push(bookmark);
+  }
+  return map;
+}
+
+export function moveBookmarkInRegions(
+  bookmarks: Bookmark[],
+  activeId: string,
+  targetRegionId: string,
+  overBookmarkId: string | null,
+  panes: PaneNode[],
+  insertAfter = false,
+): Bookmark[] {
+  if (!panes.some(p => p.id === targetRegionId)) return bookmarks;
+  const groups = groupBookmarksByRegion(bookmarks, panes);
+  let moving: Bookmark | undefined;
+  let sourceRegionId = '';
+  for (const [regionId, list] of groups) {
+    const idx = list.findIndex(b => b.id === activeId);
+    if (idx >= 0) {
+      moving = list[idx];
+      sourceRegionId = regionId;
+      break;
+    }
+  }
+  if (!moving) return bookmarks;
+  const srcList = groups.get(sourceRegionId)!;
+  const dstList = groups.get(targetRegionId)!;
+  const updatedItem: Bookmark = moving.regionId === targetRegionId ? moving : { ...moving, regionId: targetRegionId };
+
+  if (sourceRegionId === targetRegionId) {
+    const fromIdx = srcList.findIndex(b => b.id === activeId);
+    const toIdx = overBookmarkId ? srcList.findIndex(b => b.id === overBookmarkId) : srcList.length - 1;
+    if (toIdx < 0 || fromIdx === toIdx) return bookmarks;
+    const nextList = [...srcList];
+    nextList.splice(fromIdx, 1);
+    nextList.splice(toIdx, 0, updatedItem);
+    groups.set(sourceRegionId, nextList);
+  } else {
+    const nextSrc = srcList.filter(b => b.id !== activeId);
+    const nextDst = [...dstList];
+    if (overBookmarkId) {
+      const overIdx = nextDst.findIndex(b => b.id === overBookmarkId);
+      if (overIdx >= 0) nextDst.splice(overIdx + (insertAfter ? 1 : 0), 0, updatedItem);
+      else nextDst.push(updatedItem);
+    } else {
+      nextDst.push(updatedItem);
+    }
+    groups.set(sourceRegionId, nextSrc);
+    groups.set(targetRegionId, nextDst);
+  }
+
+  return panes.flatMap(pane => groups.get(pane.id) || []);
+}
+
+export function upsertBookmarkInRegion(
+  bookmarks: Bookmark[],
+  bookmark: Bookmark,
+  targetRegionId: string,
+  positionInRegion: number,
+  panes: PaneNode[],
+): Bookmark[] {
+  const safeRegion = panes.some(p => p.id === targetRegionId) ? targetRegionId : panes[0]?.id || DEFAULT_REGION_ID;
+  const without = bookmarks.filter(b => b.id !== bookmark.id);
+  const groups = groupBookmarksByRegion(without, panes);
+  const targetList = [...(groups.get(safeRegion) || [])];
+  const clamped = Math.max(0, Math.min(positionInRegion, targetList.length));
+  targetList.splice(clamped, 0, { ...bookmark, regionId: safeRegion });
+  groups.set(safeRegion, targetList);
+  return panes.flatMap(pane => groups.get(pane.id) || []);
+}
+
+export function materializeBookmarksForLayout(
+  bookmarks: Bookmark[],
+  layout: LayoutNode,
+  regionOverrides?: Map<string, string>,
+): { bookmarks: Bookmark[]; movedCount: number } {
+  const panes = collectPanes(layout);
+  const validIds = new Set(panes.map(p => p.id));
+  const fallback = panes[0]?.id || DEFAULT_REGION_ID;
+  let movedCount = 0;
+  const groups = new Map<string, Bookmark[]>();
+  for (const pane of panes) groups.set(pane.id, []);
+  for (const bookmark of bookmarks) {
+    const preferred = regionOverrides?.get(bookmark.id) ?? bookmark.regionId ?? fallback;
+    const assigned = validIds.has(preferred) ? preferred : fallback;
+    if (assigned !== (bookmark.regionId || fallback) && !validIds.has(bookmark.regionId || fallback)) {
+      movedCount++;
+    }
+    groups.get(assigned)!.push({ ...bookmark, regionId: assigned });
+  }
+  return { bookmarks: panes.flatMap(p => groups.get(p.id) || []), movedCount };
+}
+
 export class APIError extends Error {
   status: number;
-  constructor(message: string, status: number) { super(message); this.status = status; }
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
 }
+
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  const response = await fetch(`/api${path}`, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const response = await fetch(`/api${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
   const data = await response.json().catch(() => ({ error: '服务器响应无效，请稍后重试' }));
   if (!response.ok) throw new APIError(data.error || '请求失败', response.status);
   return data as T;

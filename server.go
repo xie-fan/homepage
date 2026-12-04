@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -36,6 +37,10 @@ const (
 	loginRateLimit     = 5
 	loginRateWindow    = 30 * time.Minute
 	defaultRateWindow  = 15 * time.Minute
+	maxLayoutRegions   = 12
+	maxLayoutDepth     = 6
+	minSplitSize       = 5.0
+	maxSplitSize       = 100.0
 	invalidURLMessage  = "请输入不含账号密码的 HTTP/HTTPS 网址"
 	notFoundHTML       = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>页面不存在 · 收藏</title><style>:root{font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#202630;background:#f7f8fa;--card:#fff;--muted:#606b7a;--line:#dce1e8;--accent:#285fde}@media(prefers-color-scheme:dark){:root{color:#e6ebf3;background:#14181f;--card:#1c222c;--muted:#a0adbf;--line:#364151;--accent:#88b1ff}}body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px;box-sizing:border-box}main{max-width:380px;width:100%;padding:32px;border:1px solid var(--line);border-radius:16px;background:var(--card);text-align:center}h1{margin:0 0 10px;font-size:22px}p{margin:0 0 24px;color:var(--muted);font-size:14px;line-height:1.7}a{display:inline-block;padding:10px 18px;border-radius:8px;background:var(--accent);color:#fff;text-decoration:none;font-size:14px}@media(prefers-color-scheme:dark){a{color:#101e35}}</style></head><body><main><h1>页面不存在</h1><p>你访问的地址不存在，可能已被移动或输入有误。</p><a href="/">返回首页</a></main></body></html>`
 )
@@ -43,19 +48,30 @@ const (
 var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,32}$`)
 
 type Bookmark struct {
-	ID    string   `json:"id"`
-	URL   string   `json:"url"`
-	Title string   `json:"title"`
-	Icon  string   `json:"icon"`
-	Tags  []string `json:"tags"`
+	ID       string   `json:"id"`
+	URL      string   `json:"url"`
+	Title    string   `json:"title"`
+	Icon     string   `json:"icon"`
+	Tags     []string `json:"tags"`
+	RegionID string   `json:"regionId,omitempty"`
 }
 type Grid struct {
 	Columns int `json:"columns"`
 	Rows    int `json:"rows"`
 }
+type LayoutNode struct {
+	Type      string       `json:"type"`
+	ID        string       `json:"id"`
+	Title     string       `json:"title,omitempty"`
+	Columns   int          `json:"columns,omitzero"`
+	Direction string       `json:"direction,omitempty"`
+	Sizes     []float64    `json:"sizes,omitempty"`
+	Children  []LayoutNode `json:"children,omitempty"`
+}
 type Settings struct {
-	Desktop Grid `json:"desktop"`
-	Mobile  Grid `json:"mobile"`
+	Desktop Grid        `json:"desktop"`
+	Mobile  Grid        `json:"mobile"`
+	Layout  *LayoutNode `json:"layout,omitzero"`
 }
 type Library struct {
 	Version   int64      `json:"version"`
@@ -552,6 +568,60 @@ func validURL(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil
 }
+func validateLayoutNode(node LayoutNode, depth int, nodeIDs, regionIDs map[string]bool) error {
+	if depth > maxLayoutDepth {
+		return errors.New("布局嵌套层级过深")
+	}
+	if strings.TrimSpace(node.ID) != node.ID || node.ID == "" || len(node.ID) > 80 || nodeIDs[node.ID] {
+		return errors.New("布局区域标识重复或无效")
+	}
+	nodeIDs[node.ID] = true
+	switch node.Type {
+	case "pane":
+		if len(node.Title) > 120 {
+			return errors.New("区域名称不能超过 120 字节")
+		}
+		if node.Columns != 0 && (node.Columns < 2 || node.Columns > 12) {
+			return errors.New("区域列数支持自动或 2–12 列")
+		}
+		if node.Direction != "" || len(node.Sizes) != 0 || len(node.Children) != 0 {
+			return errors.New("区域节点配置无效")
+		}
+		if len(regionIDs) >= maxLayoutRegions {
+			return errors.New("最多支持 12 个区域")
+		}
+		regionIDs[node.ID] = true
+		return nil
+	case "split":
+		if node.Direction != "horizontal" && node.Direction != "vertical" {
+			return errors.New("布局分割方向无效")
+		}
+		if node.Title != "" || node.Columns != 0 {
+			return errors.New("分割节点不能包含区域属性")
+		}
+		if len(node.Children) < 2 || len(node.Children) > maxLayoutRegions || len(node.Sizes) != len(node.Children) {
+			return errors.New("分割区域数量或比例无效")
+		}
+		var sum float64
+		for _, size := range node.Sizes {
+			if math.IsNaN(size) || math.IsInf(size, 0) || size < minSplitSize || size > maxSplitSize {
+				return errors.New("单个区域比例需在 5%–100% 之间")
+			}
+			sum += size
+		}
+		if math.Abs(sum-100) > 1.0 {
+			return errors.New("分割比例总和必须为 100%")
+		}
+		for _, child := range node.Children {
+			if err := validateLayoutNode(child, depth+1, nodeIDs, regionIDs); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return errors.New("布局节点类型无效")
+	}
+}
 func validateLibrary(lib Library) error {
 	if lib.Version < 0 || len(lib.Bookmarks) > 5000 {
 		return errors.New("最多支持 5000 条书签")
@@ -562,6 +632,17 @@ func validateLibrary(lib Library) error {
 	if lib.Settings.Mobile.Columns < 2 || lib.Settings.Mobile.Columns > 6 || lib.Settings.Mobile.Rows < 1 || lib.Settings.Mobile.Rows > 8 {
 		return errors.New("手机布局支持 2–6 列、1–8 行")
 	}
+	var regionIDs map[string]bool
+	if lib.Settings.Layout != nil {
+		nodeIDs := map[string]bool{}
+		regionIDs = map[string]bool{}
+		if err := validateLayoutNode(*lib.Settings.Layout, 1, nodeIDs, regionIDs); err != nil {
+			return err
+		}
+		if len(regionIDs) == 0 {
+			return errors.New("至少保留一个区域")
+		}
+	}
 	ids := map[string]bool{}
 	urls := map[string]bool{}
 	for _, b := range lib.Bookmarks {
@@ -569,6 +650,11 @@ func validateLibrary(lib Library) error {
 			return errors.New("书签标识重复或无效")
 		}
 		ids[b.ID] = true
+		if b.RegionID != "" {
+			if strings.TrimSpace(b.RegionID) != b.RegionID || len(b.RegionID) > 80 || (regionIDs != nil && !regionIDs[b.RegionID]) {
+				return errors.New("书签所属区域无效")
+			}
+		}
 		if !validURL(b.URL) || (b.Icon != "" && !validURL(b.Icon)) {
 			return errors.New(invalidURLMessage)
 		}

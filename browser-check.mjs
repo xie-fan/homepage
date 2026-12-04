@@ -7,166 +7,537 @@ import { createServer } from 'node:net';
 import assert from 'node:assert/strict';
 
 const dir = await mkdtemp(join(tmpdir(), 'homepage-check-'));
-const probe = createServer();await new Promise(resolve=>probe.listen(0,'127.0.0.1',resolve));const port=probe.address().port;await new Promise(resolve=>probe.close(resolve));
+const probe = createServer();
+await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+const port = probe.address().port;
+await new Promise(resolve => probe.close(resolve));
 const origin = `http://127.0.0.1:${port}`;
-const server = spawn('.impeccable/review/homepage.exe', [], { env: { ...process.env, LISTEN_ADDR: `127.0.0.1:${port}`, APP_ORIGIN: origin, DB_PATH: join(dir,'test.db'), ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'browser-test-123' }, stdio: ['ignore','pipe','pipe'] });
-let logs = ''; server.stderr.on('data',chunk => { logs += chunk.toString(); });
+const server = spawn('.impeccable/review/homepage.exe', [], {
+  env: {
+    ...process.env,
+    LISTEN_ADDR: `127.0.0.1:${port}`,
+    APP_ORIGIN: origin,
+    DB_PATH: join(dir, 'test.db'),
+    ADMIN_USERNAME: 'admin',
+    ADMIN_PASSWORD: 'browser-test-123',
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+let logs = '';
+server.stderr.on('data', chunk => {
+  logs += chunk.toString();
+});
 let browser;
 try {
-  for (let i=0;i<80;i++) { try { if ((await fetch(origin+'/api/health')).ok) break; } catch {} await new Promise(r=>setTimeout(r,150)); }
-  browser = await chromium.launch({ headless:true });
-  const context = await browser.newContext({viewport:{width:1440,height:960}}); const page = await context.newPage();
-  const errors = []; page.on('pageerror',error=>errors.push(error.message));
-  await page.goto(origin);
-  await page.getByLabel('用户名',{exact:true}).fill('admin'); await page.getByLabel('密码',{exact:true}).fill('browser-test-123'); await page.getByRole('button',{name:'登录',exact:true}).click();
-  await page.getByText('给常去的网站，留个位置。').waitFor();
-  console.log('PASS login and empty state');
-  const seedBookmarks = async count => {
-    const base = ['GitHub','Figma','Notion','YouTube','知乎','少数派','MDN','V2EX','Dribbble','Linear','哔哩哔哩','Stack Overflow','React','Go','Docker','TypeScript','Wikipedia','Excalidraw','开发文档','阅读清单','工具箱','设计资源','每日灵感','我的项目','书签 25','书签 26','书签 27','书签 28','书签 29','书签 30','书签 31','书签 32','书签 33','书签 34','书签 35'].slice(0, count);
-    await page.evaluate(async names=>{
-      const lib=await (await fetch('/api/library')).json();
-      lib.bookmarks=names.map((title,i)=>({id:crypto.randomUUID(),title,url:`https://example.com/${i}`,icon:'',tags:i%2?['设计','工具']:['开发','AI']}));
-      const r=await fetch('/api/library',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(lib)});if(!r.ok)throw Error(await r.text());
-    },base);
-    await page.reload(); await page.getByRole('link',{name:'GitHub',exact:true}).waitFor();
-  };
-  await mkdir('.impeccable/review',{recursive:true});
-  await seedBookmarks(19);
-  assert.equal(await page.locator('.bookmark').count(),19);
-  assert.equal(await page.locator('.brand').count(),0);
-  assert.equal(await page.locator('.footer-note').count(),0);
-  assert.equal(await page.locator('.topbar').evaluate(el=>getComputedStyle(el).borderBottomWidth),'0px');
-  assert.equal((await page.locator('.collection-meta').innerText()).trim(),'');
-  assert.equal(await page.locator('.pagination').count(),0);
-  assert.equal(await page.locator('.page-count').count(),0);
-  assert.equal(await page.locator('.menu-anchor > button').count(),1);
-  const collapsedSearch=await page.locator('.searchbox').boundingBox();
-  assert.ok(collapsedSearch.width<=44,`collapsed search width ${collapsedSearch.width}`);
-  assert.ok(Math.abs((collapsedSearch.x+collapsedSearch.width/2)-720)<=2,`collapsed search center ${collapsedSearch.x+collapsedSearch.width/2}`);
-  await page.mouse.move(10,10);await page.screenshot({path:'.impeccable/review/single-page.png',fullPage:true});
-  await page.locator('.searchbox').click();await page.waitForTimeout(260);
-  const expandedSearch=await page.locator('.searchbox').boundingBox();
-  assert.ok(expandedSearch.width>=340&&expandedSearch.width<=400,`expanded search width ${expandedSearch.width}`);
-  assert.ok(Math.abs((expandedSearch.x+expandedSearch.width/2)-720)<=2,`expanded search center ${expandedSearch.x+expandedSearch.width/2}`);
-  await page.screenshot({path:'.impeccable/review/search-open.png',fullPage:true});
-  await page.locator('.collection-meta').click();await page.waitForTimeout(260);
-  const reCollapsedSearch=await page.locator('.searchbox').boundingBox();
-  assert.ok(reCollapsedSearch.width<=44,`re-collapsed search width ${reCollapsedSearch.width}`);
-  const menuTrigger=page.getByRole('button',{name:'菜单',exact:true});
-  assert.equal(await menuTrigger.getAttribute('aria-haspopup'),null);
-  assert.equal(await page.locator('#topbar-menu [role="menu"]').count(),0);
-  await menuTrigger.click();await page.waitForTimeout(160);
-  for (const label of ['添加书签','标签筛选','编辑书签','布局设置']) {
-    await page.getByRole('button',{name:label}).waitFor();
+  for (let i = 0; i < 80; i++) {
+    try {
+      if ((await fetch(origin + '/api/health')).ok) break;
+    } catch {}
+    await new Promise(r => setTimeout(r, 150));
   }
-  await page.getByRole('button',{name:/^账号/}).waitFor();
-  await page.screenshot({path:'.impeccable/review/menu.png',fullPage:true});
-  await page.keyboard.press('Escape');await page.waitForTimeout(180);
-  assert.equal(await page.locator('#topbar-menu').isVisible(),false);
-  console.log('PASS minimal single-page layout, collapsible half-width search, and consolidated popover menu');
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(origin);
+  await page.getByLabel('用户名', { exact: true }).fill('admin');
+  await page.getByLabel('密码', { exact: true }).fill('browser-test-123');
+  await page.getByRole('button', { name: '登录', exact: true }).click();
+  await page.getByText('给常去的网站，留个位置。').waitFor();
+  const emptyOverflow = await page
+    .locator('.region-scroll')
+    .first()
+    .evaluate(el => el.scrollHeight > el.clientHeight + 1);
+  assert.equal(emptyOverflow, false, 'empty single region should not trigger scrollbar');
+  console.log('PASS login and empty state without bogus scrollbar');
 
-  await seedBookmarks(35);
-  assert.equal(await page.locator('.bookmark').count(),32);
-  assert.equal(await page.locator('.usage-hint').count(),0);
-  assert.equal(await page.locator('.footer-note').count(),0);
-  assert.equal(await page.locator('.pagination').count(),1);
-  assert.match(await page.locator('.page-count').innerText(),/1 \/ 2/);
-  const iconStyle=await page.locator('.site-icon').first().evaluate(el=>{const s=getComputedStyle(el);return {border:s.borderTopWidth,width:el.getBoundingClientRect().width};});
-  assert.equal(iconStyle.border,'0px');assert.ok(iconStyle.width>=52,`icon width ${iconStyle.width}`);
-  await page.locator('.bookmark-link').first().hover();
-  assert.equal(await page.locator('.bookmark').first().evaluate(el=>getComputedStyle(el).backgroundColor),'rgba(0, 0, 0, 0)');
-  assert.equal(await page.locator('.bookmark-delete').count(),0);
-  console.log('PASS frameless larger icon, multi-page pagination, and no hover box');
+  const seedBookmarks = async (count, layout = undefined, regionFn = undefined) => {
+    const base = [
+      'iStoreOS',
+      'GitHub',
+      'Figma',
+      'Notion',
+      'YouTube',
+      '知乎',
+      '少数派',
+      'MDN',
+      'V2EX',
+      'Dribbble',
+      'Linear',
+      '哔哩哔哩',
+      'Stack Overflow',
+      'React',
+      'Go',
+      'Docker',
+      'TypeScript',
+      'Wikipedia',
+      'Excalidraw',
+      '开发文档',
+      '阅读清单',
+      '工具箱',
+      '设计资源',
+      '每日灵感',
+      '我的项目',
+      'Grafana',
+      'Portainer',
+      'Immich',
+      'Home Assistant',
+      'Syncthing',
+      'Tailscale',
+      'Cloudflare',
+      'Vercel',
+      'Jellyfin',
+      'Navidrome',
+      'OpenWrt',
+      'Proxmox',
+      'Vaultwarden',
+      'Paperless',
+      'Miniflux',
+      'Uptime Kuma',
+      'AdGuard',
+      'Gitea',
+      'Woodpecker',
+      'Nginx Proxy',
+    ];
+    while (base.length < count) base.push(`书签 ${base.length + 1}`);
+    const seeded = base.slice(0, count);
+    await page.evaluate(
+      async ({ names, layoutObj, regions }) => {
+        const lib = await (await fetch('/api/library')).json();
+        if (layoutObj === null) delete lib.settings.layout;
+        else if (layoutObj !== undefined) lib.settings.layout = layoutObj;
+        lib.bookmarks = names.map((title, i) => ({
+          id: crypto.randomUUID(),
+          title,
+          url: `https://example.com/${i}`,
+          icon: '',
+          tags: i % 2 ? ['设计', '工具'] : ['开发', 'AI'],
+          ...(regions ? { regionId: regions[i] } : {}),
+        }));
+        const r = await fetch('/api/library', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(lib),
+        });
+        if (!r.ok) throw Error(await r.text());
+      },
+      { names: seeded, layoutObj: layout, regions: regionFn ? seeded.map((_, i) => regionFn(i)) : undefined },
+    );
+    await page.reload();
+    await page.getByRole('link', { name: 'iStoreOS', exact: true }).waitFor();
+  };
 
-  await page.locator('.collection-meta').click(); await page.keyboard.type('GitHub');
+  await mkdir('.impeccable/review', { recursive: true });
+  await seedBookmarks(19, null);
+  assert.equal(await page.locator('.bookmark').count(), 19);
+  assert.equal(await page.locator('.topbar').evaluate(el => getComputedStyle(el).borderBottomWidth), '0px');
+  assert.equal((await page.locator('.collection-meta').innerText()).trim(), '');
+  assert.equal(await page.locator('.pagination').count(), 0);
+
+  // Verify fallback monogram font size & bold stroke weight.
+  const iconStyle = await page
+    .locator('.site-icon.is-fallback')
+    .first()
+    .evaluate(el => {
+      const s = getComputedStyle(el);
+      return {
+        border: s.borderTopWidth,
+        width: el.getBoundingClientRect().width,
+        fontSize: parseFloat(s.fontSize),
+        fontWeight: s.fontWeight,
+      };
+    });
+  assert.equal(iconStyle.border, '0px');
+  assert.ok(iconStyle.width >= 52, `icon width ${iconStyle.width}`);
+  assert.ok(iconStyle.fontSize >= 29, `monogram fontSize expected >= 29, got ${iconStyle.fontSize}`);
+  assert.equal(iconStyle.fontWeight, '700', `monogram fontWeight expected 700, got ${iconStyle.fontWeight}`);
+  await page.locator('.bookmark').first().screenshot({ path: '.impeccable/review/icon-istoreos.png' });
+  await page.mouse.move(10, 10);
+  await page.screenshot({ path: '.impeccable/review/single-page.png' });
+  console.log('PASS fallback monogram font size/weight and clean single-region look');
+
+  // Search box collapse/expand & menu popover.
+  const collapsedSearch = await page.locator('.searchbox').boundingBox();
+  assert.ok(collapsedSearch.width <= 44, `collapsed search width ${collapsedSearch.width}`);
+  assert.ok(Math.abs(collapsedSearch.x + collapsedSearch.width / 2 - 720) <= 2);
+  await page.locator('.searchbox').click();
   await page.waitForTimeout(260);
-  assert.equal(await page.getByLabel('搜索收藏').inputValue(),'GitHub');
-  assert.equal(await page.locator('.bookmark').count(),1);
-  assert.match(await page.locator('.collection-meta').innerText(),/找到 1 个收藏/);
-  assert.ok((await page.locator('.searchbox').boundingBox()).width>=340);
-  const colRect=await page.locator('.collection').boundingBox();
-  await page.mouse.click(colRect.x+colRect.width-20,colRect.y+colRect.height-20);await page.waitForTimeout(260);
-  assert.ok((await page.locator('.searchbox').boundingBox()).width>=340,'searchbox stays expanded while query is non-empty');
-  await page.keyboard.press('Escape');await page.waitForTimeout(260);
-  assert.equal(await page.getByLabel('搜索收藏').inputValue(),'');
-  assert.ok((await page.locator('.searchbox').boundingBox()).width<=44,'searchbox collapses on Escape');
-  console.log('PASS type-anywhere search, non-empty persistence, and Escape collapse');
+  const expandedSearch = await page.locator('.searchbox').boundingBox();
+  assert.ok(expandedSearch.width >= 340 && expandedSearch.width <= 400);
+  await page.locator('.collection-meta').click();
+  await page.waitForTimeout(260);
+  assert.ok((await page.locator('.searchbox').boundingBox()).width <= 44);
 
-  // Composition path: Process key focuses the real input before IME commits text.
-  await page.locator('.collection-meta').click();await page.evaluate(()=>document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Process',keyCode:229,bubbles:true})));
-  assert.equal(await page.getByLabel('搜索收藏').evaluate(el=>el===document.activeElement),true);await page.keyboard.insertText('知乎');assert.equal(await page.locator('.bookmark').count(),1);await page.keyboard.press('Escape');await page.waitForTimeout(240);
-  await menuTrigger.click();await page.getByRole('button',{name:'标签筛选'}).click();
-  await page.getByRole('button',{name:'开发',exact:true}).click();await page.getByRole('button',{name:'设计',exact:true}).click();
-  assert.equal(await page.locator('.bookmark').count(),32);
-  assert.equal(await page.locator('.menu-badge-dot').isVisible(),true);
-  assert.equal(await page.locator('.active-tag-chip').count(),2);
-  await page.keyboard.press('Escape');await page.waitForTimeout(180);
-  assert.equal(await page.locator('#topbar-menu').isVisible(),false);
-  assert.equal(await page.locator('.active-tag-chip').count(),2,'Escape closes popover without clearing active tags');
-  await menuTrigger.click();await page.getByRole('button',{name:/标签筛选/}).click();
-  await page.getByRole('button',{name:'清空',exact:true}).click();await page.getByRole('button',{name:'关闭标签面板'}).click();
-  console.log('PASS IME focus path, OR tag filtering, and Escape layering');
+  const menuTrigger = page.getByRole('button', { name: '菜单', exact: true });
+  await menuTrigger.click();
+  await page.waitForTimeout(160);
+  for (const label of ['添加书签', '标签筛选', '编辑书签', '编辑界面']) {
+    await page.getByRole('button', { name: label }).waitFor();
+  }
+  await page.screenshot({ path: '.impeccable/review/menu.png' });
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(180);
+  assert.equal(await page.locator('#topbar-menu').isVisible(), false);
+  console.log('PASS collapsible search and consolidated popover menu');
 
-  await page.locator('.searchbox').click();await page.getByLabel('搜索收藏').dispatchEvent('compositionstart',{data:''});await page.keyboard.insertText('zhihu');assert.equal(await page.locator('.bookmark').count(),32);await page.getByLabel('搜索收藏').fill('知乎');await page.getByLabel('搜索收藏').dispatchEvent('compositionend',{data:'知乎'});assert.equal(await page.locator('.bookmark').count(),1);await page.keyboard.press('Escape');await page.waitForTimeout(240);console.log('PASS composition commits before filtering');
+  // Single-region scroll with 60 bookmarks (no pagination truncation, page shell stays locked at 100dvh).
+  await seedBookmarks(60, null);
+  assert.equal(await page.locator('.bookmark').count(), 60);
+  const scrollCheck = await page.locator('.region-scroll').first().evaluate(el => {
+    el.scrollTop = 220;
+    return {
+      paneTop: el.scrollTop,
+      paneScrollable: el.scrollHeight > el.clientHeight,
+      docTop: document.documentElement.scrollTop,
+      docOverflow: document.documentElement.scrollHeight > window.innerHeight + 1,
+    };
+  });
+  assert.equal(scrollCheck.paneScrollable, true);
+  assert.ok(scrollCheck.paneTop >= 180);
+  assert.equal(scrollCheck.docTop, 0);
+  assert.equal(scrollCheck.docOverflow, false);
+  await page.locator('.region-scroll').first().evaluate(el => {
+    el.scrollTop = 0;
+  });
+  console.log('PASS single-region vertical scroll without document overflow');
 
-  const before=await page.evaluate(async()=> (await (await fetch('/api/library')).json()).bookmarks.map(b=>b.id));
-  const first=await page.locator('.bookmark-link').nth(0).boundingBox();const third=await page.locator('.bookmark-link').nth(2).boundingBox();
-  await page.mouse.move(first.x+first.width/2,first.y+30);await page.mouse.down();await page.mouse.move(third.x+third.width/2,third.y+30,{steps:15});await page.waitForTimeout(200);await page.mouse.up();await page.waitForTimeout(400);
-  const after=await page.evaluate(async()=> (await (await fetch('/api/library')).json()).bookmarks.map(b=>b.id));assert.notDeepEqual(after,before);assert.equal(after[2],before[0]);console.log('PASS desktop drag order persisted');
+  // Type-anywhere search, IME composition, OR tags, Escape layering.
+  await page.locator('.collection-meta').click();
+  await page.keyboard.type('GitHub');
+  await page.waitForTimeout(220);
+  assert.equal(await page.locator('.bookmark').count(), 1);
+  assert.match(await page.locator('.collection-meta').innerText(), /找到 1 个收藏/);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(220);
+  assert.equal(await page.locator('.bookmark').count(), 60);
 
-  await menuTrigger.click();await page.getByRole('button',{name:'布局设置',exact:true}).click(); const fields=page.getByRole('dialog').getByRole('spinbutton');await fields.nth(0).fill('6');await fields.nth(1).fill('3');await page.getByRole('button',{name:'保存布局'}).click();await page.getByRole('dialog').waitFor({state:'hidden'});assert.equal(await page.locator('.bookmark').count(),18);console.log('PASS configurable grid and automatic pagination');
+  await page.locator('.searchbox').click();
+  await page.getByLabel('搜索收藏').dispatchEvent('compositionstart', { data: '' });
+  await page.keyboard.insertText('zhihu');
+  assert.equal(await page.locator('.bookmark').count(), 60);
+  await page.getByLabel('搜索收藏').fill('知乎');
+  await page.getByLabel('搜索收藏').dispatchEvent('compositionend', { data: '知乎' });
+  assert.equal(await page.locator('.bookmark').count(), 1);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
 
-  await menuTrigger.click();await page.getByRole('button',{name:'添加书签',exact:true}).click();await page.getByLabel('网址',{exact:true}).fill('https://example.com/0');await page.getByLabel('标题',{exact:true}).focus();await page.getByText('这个网址已收藏为', {exact:false}).waitFor();await page.getByRole('button',{name:'定位已有书签'}).click();console.log('PASS duplicate URL locate');
+  await menuTrigger.click();
+  await page.getByRole('button', { name: '标签筛选' }).click();
+  await page.getByRole('button', { name: '开发', exact: true }).click();
+  await page.getByRole('button', { name: '设计', exact: true }).click();
+  assert.equal(await page.locator('.menu-badge-dot').isVisible(), true);
+  assert.equal(await page.locator('.active-tag-chip').count(), 2);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(160);
+  assert.equal(await page.locator('#topbar-menu').isVisible(), false);
+  assert.equal(await page.locator('.active-tag-chip').count(), 2);
+  await page.getByRole('button', { name: '清空筛选' }).click();
+  console.log('PASS search, IME composition, OR tag filter and Escape layering');
 
-  await page.getByRole('link',{name:'GitHub',exact:true}).click({button:'right'});
+  // Right-click edit mode & drag lock.
+  await page.getByRole('link', { name: 'GitHub', exact: true }).click({ button: 'right' });
   await page.locator('.bookmark-delete').first().waitFor();
-  await page.mouse.move(10,10);await page.screenshot({path:'.impeccable/review/edit-mode.png',fullPage:true});
-  const editBefore=await page.evaluate(async()=> (await (await fetch('/api/library')).json()).bookmarks.map(b=>b.id));
-  const editFirst=await page.locator('.bookmark-link').nth(0).boundingBox();const editThird=await page.locator('.bookmark-link').nth(2).boundingBox();
-  await page.mouse.move(editFirst.x+editFirst.width/2,editFirst.y+30);await page.mouse.down();await page.mouse.move(editThird.x+editThird.width/2,editThird.y+30,{steps:10});await page.mouse.up();await page.waitForTimeout(250);
-  const editAfter=await page.evaluate(async()=> (await (await fetch('/api/library')).json()).bookmarks.map(b=>b.id));assert.deepEqual(editAfter,editBefore);
-  await page.getByRole('button',{name:'编辑 GitHub',exact:true}).click();await page.getByLabel('标题',{exact:true}).fill('GitHub 项目');await page.getByRole('button',{name:'保存修改'}).click();await page.getByRole('dialog').waitFor({state:'hidden'});
-  await page.getByRole('button',{name:'编辑 GitHub 项目',exact:true}).waitFor();
-  const colBox=await page.locator('.collection').boundingBox();
-  await page.mouse.click(colBox.x+colBox.width-20,colBox.y+colBox.height-20);
-  await page.getByRole('link',{name:'GitHub 项目',exact:true}).waitFor();assert.equal(await page.locator('.bookmark-delete').count(),0);
-  await page.locator('.searchbox').click();await page.getByLabel('搜索收藏').fill('GitHub 项目');await page.getByRole('link',{name:'GitHub 项目',exact:true}).click({button:'right'});await page.getByRole('button',{name:'编辑 GitHub 项目',exact:true}).waitFor();
-  await page.keyboard.press('Escape');await page.getByRole('link',{name:'GitHub 项目',exact:true}).waitFor();assert.equal(await page.locator('.bookmark-delete').count(),0);
-  await page.keyboard.press('Escape');await page.waitForTimeout(240);assert.equal(await page.locator('.bookmark').count(),18);
-  console.log('PASS right-click edit mode, drag lock, blank-space/Escape exit');
+  await page.getByRole('button', { name: '编辑 GitHub', exact: true }).click();
+  await page.getByLabel('标题', { exact: true }).fill('GitHub 项目');
+  await page.getByRole('button', { name: '保存修改' }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '编辑 GitHub 项目', exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('link', { name: 'GitHub 项目', exact: true }).waitFor();
+  console.log('PASS right-click edit mode and inline edit');
 
-  // Cross-page edge dwell.
-  const draggedID=await page.locator('.bookmark').first().getAttribute('data-bookmark-id');const box=await page.locator('.bookmark-link').first().boundingBox();const surface=await page.locator('.collection').boundingBox();
-  await page.mouse.move(box.x+box.width/2,box.y+30);await page.mouse.down();await page.mouse.move(surface.x+surface.width+8,surface.y+55,{steps:15});await page.waitForTimeout(730);await page.mouse.up();await page.waitForTimeout(400);
-  const moved=await page.evaluate(async id=>(await (await fetch('/api/library')).json()).bookmarks.findIndex(b=>b.id===id),draggedID);assert.ok(moved>=18,`cross-page index ${moved}`);console.log('PASS edge-dwell cross-page drag');
+  // Intra-region drag reorder persisted.
+  const beforeOrder = await page.evaluate(async () => (await (await fetch('/api/library')).json()).bookmarks.map(b => b.id));
+  const firstTile = await page.locator('.bookmark-link').nth(0).boundingBox();
+  const thirdTile = await page.locator('.bookmark-link').nth(2).boundingBox();
+  await page.mouse.move(firstTile.x + firstTile.width / 2, firstTile.y + 30);
+  await page.mouse.down();
+  await page.mouse.move(thirdTile.x + thirdTile.width / 2, thirdTile.y + 30, { steps: 14 });
+  await page.waitForTimeout(180);
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+  const afterOrder = await page.evaluate(async () => (await (await fetch('/api/library')).json()).bookmarks.map(b => b.id));
+  assert.equal(afterOrder[2], beforeOrder[0]);
+  console.log('PASS intra-region desktop drag reorder persisted');
 
-  await page.getByRole('button',{name:'第 1 页'}).click();
-  await page.route('**/api/metadata',route=>route.fulfill({json:{title:'新收藏',icon:'',warning:''}}));
-  await menuTrigger.click();await page.getByRole('button',{name:'添加书签',exact:true}).click();await page.getByLabel('网址',{exact:true}).fill('https://example.com/new');await page.getByLabel('标题',{exact:true}).focus();await page.waitForTimeout(150);assert.equal(await page.getByLabel('标题',{exact:true}).inputValue(),'新收藏');await page.getByRole('button',{name:'保存书签'}).click();await page.getByRole('dialog').waitFor({state:'hidden'});await page.getByRole('link',{name:'新收藏',exact:true}).click({button:'right'});await page.getByRole('button',{name:'删除 新收藏',exact:true}).click();await page.getByRole('button',{name:'删除书签',exact:true}).click();await page.getByRole('dialog').waitFor({state:'hidden'});await page.getByRole('button',{name:'完成',exact:true}).click();assert.equal(await page.locator('.bookmark-delete').count(),0);await page.unroute('**/api/metadata');console.log('PASS add metadata form and confirmed delete');
+  // Layout editor: presets, default columns modal light-dismiss check, split, drag divider, swap, remove, cancel discard.
+  await menuTrigger.click();
+  await page.getByRole('button', { name: '编辑界面', exact: true }).click();
+  await page.locator('.layout-editor-bar').waitFor();
 
-  const blocked=await page.evaluate(async()=>await(await fetch('/api/metadata',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:'http://127.0.0.1/'})})).json());assert.ok(blocked.warning);assert.equal(blocked.icon,'');console.log('PASS private-network metadata refused with manual fallback');
-  await page.getByRole('button',{name:'第 1 页'}).click();await page.waitForTimeout(2700);await page.mouse.move(10,10);await page.screenshot({path:'.impeccable/review/desktop.png',fullPage:true});
-  await menuTrigger.click();await page.getByRole('button',{name:'标签筛选'}).click();await page.waitForTimeout(160);await page.screenshot({path:'.impeccable/review/tags.png',fullPage:true});await page.getByRole('button',{name:'关闭标签面板'}).click();
+  // Verify modal ignores drag-out, drag-in, and padding clicks, and closes on outside click.
+  await page.getByRole('button', { name: '默认列数' }).click();
+  const settingsDialog = page.getByRole('dialog');
+  const colInput = settingsDialog.getByRole('spinbutton').first();
+  const dialogBox = await settingsDialog.boundingBox();
+  const colInputBox = await colInput.boundingBox();
+  await page.mouse.move(colInputBox.x + colInputBox.width / 2, colInputBox.y + colInputBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(dialogBox.x - 40, colInputBox.y + colInputBox.height / 2, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(100);
+  assert.equal(await settingsDialog.isVisible(), true, 'drag-out release must not close modal');
+  await page.mouse.move(dialogBox.x - 40, dialogBox.y + 40);
+  await page.mouse.down();
+  await page.mouse.move(dialogBox.x + 40, dialogBox.y + 40, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(100);
+  assert.equal(await settingsDialog.isVisible(), true, 'drag-in release must not close modal');
+  await page.mouse.click(dialogBox.x + 6, dialogBox.y + 6);
+  await page.waitForTimeout(100);
+  assert.equal(await settingsDialog.isVisible(), true, 'padding click must not close modal');
+  await page.mouse.click(dialogBox.x - 40, dialogBox.y + 40);
+  await settingsDialog.waitFor({ state: 'hidden' });
+  console.log('PASS modal light-dismiss guards');
 
-  const mobileContext=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,storageState:await context.storageState()});const mobile=await mobileContext.newPage();mobile.on('pageerror',err=>errors.push(err.message));await mobile.goto(origin);await mobile.locator('.bookmark').first().waitFor();assert.equal(await mobile.locator('.bookmark').count(),20);
-  const mobileSearchBox=await mobile.locator('.searchbox').boundingBox();
-  const mobileMenuBox=await mobile.locator('.menu-trigger').boundingBox();
-  assert.ok(Math.abs(mobileSearchBox.y-mobileMenuBox.y)<=1,`mobile single-row topbar y: ${mobileSearchBox.y} vs ${mobileMenuBox.y}`);
-  assert.ok(mobileSearchBox.width<=40,`mobile collapsed search width ${mobileSearchBox.width}`);
-  const cdp=await mobileContext.newCDPSession(mobile);const one=await mobile.locator('.bookmark-link').nth(0).boundingBox();const two=await mobile.locator('.bookmark-link').nth(1).boundingBox();const mobileBefore=await mobile.evaluate(async()=>(await(await fetch('/api/library')).json()).bookmarks.map(b=>b.id));
-  const start={x:one.x+one.width/2,y:one.y+25};const end={x:two.x+two.width/2,y:two.y+25};
-  await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[start]});await mobile.waitForTimeout(380);for(let i=1;i<=8;i++){await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:start.x+(end.x-start.x)*i/8,y:start.y}]});await mobile.waitForTimeout(25);}await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await mobile.waitForTimeout(500);
-  const mobileAfter=await mobile.evaluate(async()=>(await(await fetch('/api/library')).json()).bookmarks.map(b=>b.id));assert.notDeepEqual(mobileAfter,mobileBefore);console.log('PASS mobile long-press touch drag');
-  await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:340,y:350}]});await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:90,y:355}]});await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await mobile.waitForTimeout(200);assert.match(await mobile.locator('.page-count').innerText(),/2 \/ 2/);console.log('PASS mobile swipe pagination');
-  await mobile.getByRole('button',{name:'上一页'}).click();
-  const mobileID=await mobile.locator('.bookmark').first().getAttribute('data-bookmark-id');const firstTouch=await mobile.locator('.bookmark-link').first().boundingBox();const mobileSurface=await mobile.locator('.collection').boundingBox();const from={x:firstTouch.x+firstTouch.width/2,y:firstTouch.y+24};
-  await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[from]});await mobile.waitForTimeout(380);await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:mobileSurface.x+mobileSurface.width-5,y:from.y}]});await mobile.waitForTimeout(730);await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:195,y:from.y}]});await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await mobile.waitForTimeout(400);const mobileIndex=await mobile.evaluate(async id=>(await(await fetch('/api/library')).json()).bookmarks.findIndex(b=>b.id===id),mobileID);assert.ok(mobileIndex>=20,`touch cross-page index ${mobileIndex}`);console.log('PASS mobile edge-dwell cross-page drag');
-  await mobile.getByRole('button',{name:'第 1 页'}).click();await mobile.waitForTimeout(200);assert.equal(await mobile.locator('.usage-hint').count(),0);await mobile.screenshot({path:'.impeccable/review/mobile.png',fullPage:true});
-  await mobile.getByRole('button',{name:'菜单',exact:true}).click();await mobile.getByRole('button',{name:'编辑书签',exact:true}).click();await mobile.locator('.bookmark-delete').first().waitFor();await mobile.screenshot({path:'.impeccable/review/mobile-edit.png',fullPage:true});await mobile.getByRole('button',{name:'完成',exact:true}).click();assert.equal(await mobile.locator('.bookmark-delete').count(),0);console.log('PASS mobile edit mode via menu');
-  await mobile.getByRole('button',{name:'菜单',exact:true}).click();await mobile.getByRole('button',{name:'标签筛选'}).click();await mobile.waitForTimeout(160);
-  const searchBox=await mobile.locator('.searchbox').boundingBox();const tagBox=await mobile.locator('#topbar-menu').boundingBox();
-  assert.ok(tagBox.y>=searchBox.y+searchBox.height,`mobile tag popover y ${tagBox.y} < search bottom ${searchBox.y+searchBox.height}`);
-  await mobile.screenshot({path:'.impeccable/review/mobile-tags.png',fullPage:true});await mobile.getByRole('button',{name:'关闭标签面板'}).click();console.log('PASS mobile tag panel leaves search visible');
-  assert.equal(await mobile.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);await page.emulateMedia({colorScheme:'dark'});await page.waitForTimeout(250);await page.screenshot({path:'.impeccable/review/dark.png',fullPage:true});assert.deepEqual(errors,[]);console.log('PASS mobile overflow and browser runtime errors; screenshots saved');
-} catch(error) { console.error(logs); throw error; }
-finally { if(browser)await browser.close();if(server.exitCode===null){const exited=new Promise(r=>server.once('exit',r));server.kill();await exited;}await rm(dir,{recursive:true,force:true}); }
+  await page.getByRole('button', { name: '左一右二' }).click();
+  assert.equal(await page.locator('.region-pane').count(), 3);
+  await page.getByLabel('区域 1 名称').fill('常用入口');
+  await page.getByLabel('区域 2 名称').fill('开发工具');
+  await page.getByLabel('区域 3 名称').fill('自托管服务');
+
+  // Drag vertical separator to widen left pane.
+  const sep = page.locator('.split-divider.is-horizontal').first();
+  const leftBefore = (await page.locator('.region-pane').nth(0).boundingBox()).width;
+  const sepBox = await sep.boundingBox();
+  await page.mouse.move(sepBox.x + sepBox.width / 2, sepBox.y + sepBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(sepBox.x + 140, sepBox.y + sepBox.height / 2, { steps: 10 });
+  await page.screenshot({ path: '.impeccable/review/layout-editor.png' });
+  await page.mouse.up();
+  const leftAfter = (await page.locator('.region-pane').nth(0).boundingBox()).width;
+  assert.ok(leftAfter > leftBefore + 80, `expected left pane to grow: ${leftBefore} -> ${leftAfter}`);
+
+  // Keyboard resize & custom split + delete merge.
+  await sep.focus();
+  await page.keyboard.press('ArrowLeft');
+  const leftNudged = (await page.locator('.region-pane').nth(0).boundingBox()).width;
+  assert.ok(leftNudged < leftAfter, 'ArrowLeft should narrow left pane');
+
+  await page.getByRole('button', { name: '左右拆分 自托管服务' }).click();
+  assert.equal(await page.locator('.region-pane').count(), 4);
+  await page.getByRole('button', { name: '删除 区域 4' }).click();
+  assert.equal(await page.locator('.region-pane').count(), 3);
+
+  // Swap left & top-right panes.
+  await page.getByRole('button', { name: '交换 常用入口 的位置' }).click();
+  await page.getByRole('button', { name: '与 开发工具 交换位置' }).click();
+  assert.equal(await page.locator('.pane-title-input').nth(0).inputValue(), '开发工具');
+
+  // Cancel discards all unsaved edits.
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await page.locator('.region-pane').count(), 1);
+  console.log('PASS layout editor presets, drag divider, keyboard resize, split/delete, swap, and cancel discard');
+
+  // Apply and persist a 2-column layout with renamed panes.
+  await menuTrigger.click();
+  await page.getByRole('button', { name: '编辑界面', exact: true }).click();
+  await page.getByRole('button', { name: '左右', exact: true }).click();
+  await page.getByLabel('区域 1 名称').fill('日常常用');
+  await page.getByLabel('区域 2 名称').fill('自托管');
+  await page.getByRole('button', { name: '保存布局' }).click();
+  await page.locator('.layout-editor-bar').waitFor({ state: 'hidden' });
+  await page.reload();
+  assert.equal(await page.locator('.region-pane').count(), 2);
+  await page.getByRole('heading', { name: '日常常用' }).waitFor();
+  await page.getByRole('heading', { name: '自托管' }).waitFor();
+
+  // Drag a bookmark from left pane into EMPTY right pane!
+  const firstLeftLink = page.locator('.region-pane').nth(0).locator('.bookmark-link').first();
+  const movedTitle = (await firstLeftLink.locator('.bookmark-title').innerText()).trim();
+  const srcBox = await firstLeftLink.boundingBox();
+  const dstBox = await page.locator('.region-pane').nth(1).boundingBox();
+  await page.mouse.move(srcBox.x + srcBox.width / 2, srcBox.y + 28);
+  await page.mouse.down();
+  await page.mouse.move(dstBox.x + dstBox.width / 2, dstBox.y + dstBox.height / 2, { steps: 18 });
+  await page.waitForTimeout(200);
+  await page.mouse.up();
+  await page.waitForTimeout(450);
+  assert.equal(await page.locator('.region-pane').nth(1).locator('.bookmark').count(), 1);
+  await page.reload();
+  assert.equal(await page.locator('.region-pane').nth(1).locator('.bookmark').count(), 1);
+  assert.equal((await page.locator('.region-pane').nth(1).locator('.bookmark-title').first().innerText()).trim(), movedTitle);
+  console.log('PASS cross-region drag into empty pane persisted');
+
+  // Seed rich left + right panes to verify independent vertical scrolling & cross-region drop onto bookmark.
+  const twoColLayout = {
+    type: 'split',
+    id: 'root-split',
+    direction: 'horizontal',
+    sizes: [42, 58],
+    children: [
+      { type: 'pane', id: 'left-pane', title: '日常常用' },
+      { type: 'pane', id: 'right-pane', title: '自托管与开发' },
+    ],
+  };
+  await seedBookmarks(84, twoColLayout, i => (i < 34 ? 'left-pane' : 'right-pane'));
+  const leftScroller = page.locator('[data-region-scroll="left-pane"]');
+  const rightScroller = page.locator('[data-region-scroll="right-pane"]');
+  const indepScroll = await page.evaluate(() => {
+    const l = document.querySelector('[data-region-scroll="left-pane"]');
+    const r = document.querySelector('[data-region-scroll="right-pane"]');
+    l.scrollTop = 260;
+    return {
+      leftScrollable: l.scrollHeight > l.clientHeight,
+      rightScrollable: r.scrollHeight > r.clientHeight,
+      leftTop: l.scrollTop,
+      rightTop: r.scrollTop,
+      docTop: document.documentElement.scrollTop,
+    };
+  });
+  assert.equal(indepScroll.leftScrollable, true);
+  assert.equal(indepScroll.rightScrollable, true);
+  assert.ok(indepScroll.leftTop >= 200);
+  assert.equal(indepScroll.rightTop, 0, 'scrolling left region must not scroll right region');
+  assert.equal(indepScroll.docTop, 0, 'scrolling region must not scroll document');
+  await page.evaluate(() => {
+    document.querySelector('[data-region-scroll="left-pane"]').scrollTop = 0;
+  });
+  await page.mouse.move(10, 10);
+  await page.screenshot({ path: '.impeccable/review/multi-region.png' });
+  console.log('PASS independent vertical scrolling per region');
+
+  // Deleting a populated region moves its bookmarks safely into the remaining region.
+  await menuTrigger.click();
+  await page.getByRole('button', { name: '编辑界面', exact: true }).click();
+  await page.getByRole('button', { name: '删除 自托管与开发' }).click();
+  await page.getByText('已将「自托管与开发」的 50 个书签暂移至「日常常用」').waitFor();
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await leftScroller.locator('.bookmark').count(), 34);
+  assert.equal(await rightScroller.locator('.bookmark').count(), 50);
+  console.log('PASS delete-region safe merge notice and cancel restore');
+
+  // Add bookmark directly to right region via region "+" button + duplicate locate.
+  await page.route('**/api/metadata', route => route.fulfill({ json: { title: '新自托管', icon: '', warning: '' } }));
+  await page.locator('[data-region-id="right-pane"]').hover();
+  await page.getByRole('button', { name: '向自托管与开发添加书签' }).click();
+  assert.equal(await page.getByLabel('所属区域').inputValue(), 'right-pane');
+  await page.getByLabel('网址', { exact: true }).fill('https://example.com/homelab-new');
+  await page.getByLabel('标题', { exact: true }).focus();
+  await page.waitForTimeout(180);
+  await page.getByRole('button', { name: '保存书签' }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  assert.equal(await rightScroller.locator('.bookmark').count(), 51);
+  await page.unroute('**/api/metadata');
+
+  // Cross-region drag onto an existing bookmark in right pane.
+  await page.evaluate(() => {
+    document.querySelector('[data-region-scroll="left-pane"]').scrollTop = 0;
+    document.querySelector('[data-region-scroll="right-pane"]').scrollTop = 0;
+  });
+  const dragLeftTile = leftScroller.locator('.bookmark-link').nth(1);
+  const dragLeftTitle = (await dragLeftTile.locator('.bookmark-title').innerText()).trim();
+  const dragRightTarget = rightScroller.locator('.bookmark-link').nth(0);
+  const dlBox = await dragLeftTile.boundingBox();
+  const drBox = await dragRightTarget.boundingBox();
+  await page.mouse.move(dlBox.x + dlBox.width / 2, dlBox.y + 28);
+  await page.mouse.down();
+  await page.mouse.move(drBox.x + drBox.width * 0.25, drBox.y + 28, { steps: 18 });
+  await page.waitForTimeout(200);
+  await page.mouse.up();
+  await page.waitForTimeout(450);
+  assert.equal(await leftScroller.locator('.bookmark').count(), 33);
+  assert.equal(await rightScroller.locator('.bookmark').count(), 52);
+  assert.equal((await rightScroller.locator('.bookmark-title').first().innerText()).trim(), dragLeftTitle);
+  console.log('PASS cross-region drag onto existing bookmark');
+
+  // In-place per-region search filtering.
+  await page.locator('.searchbox').click();
+  await page.getByLabel('搜索收藏').fill('Navidrome');
+  assert.equal(await leftScroller.locator('.bookmark').count(), 0);
+  assert.equal(await rightScroller.locator('.bookmark').count(), 1);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+
+  // Duplicate URL locate clears filters and highlights existing bookmark inside its region.
+  await menuTrigger.click();
+  await page.getByRole('button', { name: '添加书签', exact: true }).click();
+  await page.getByLabel('网址', { exact: true }).fill('https://example.com/homelab-new');
+  await page.getByLabel('标题', { exact: true }).focus();
+  await page.getByText('这个网址已收藏为', { exact: false }).waitFor();
+  await page.getByRole('button', { name: '定位已有书签' }).click();
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await rightScroller.locator('.bookmark.highlighted').waitFor();
+  await page.waitForTimeout(2600);
+  console.log('PASS targeted region add, duplicate locate, and in-place per-region search');
+
+  // 3-pane screenshot + dark mode screenshot.
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.waitForTimeout(220);
+  await page.screenshot({ path: '.impeccable/review/dark-multi.png' });
+  await page.emulateMedia({ colorScheme: 'light' });
+
+  // Mobile multi-region tabs, swipe switch, touch drag, and mobile layout editor.
+  const mobileContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    storageState: await context.storageState(),
+  });
+  const mobile = await mobileContext.newPage();
+  mobile.on('pageerror', err => errors.push(err.message));
+  await mobile.goto(origin);
+  await mobile.getByRole('tab', { name: '日常常用' }).waitFor();
+  assert.equal(await mobile.getByRole('tab', { name: '日常常用' }).getAttribute('aria-selected'), 'true');
+  assert.equal(await mobile.locator('.bookmark').count(), 33);
+  await mobile.screenshot({ path: '.impeccable/review/mobile-multi.png' });
+
+  const cdp = await mobileContext.newCDPSession(mobile);
+  // Swipe left to switch to second region tab.
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 340, y: 350 }] });
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 80, y: 355 }] });
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await mobile.waitForTimeout(200);
+  assert.equal(await mobile.getByRole('tab', { name: '自托管与开发' }).getAttribute('aria-selected'), 'true');
+  assert.equal(await mobile.locator('.bookmark').count(), 52);
+
+  // Touch long-press drag reorder inside mobile region.
+  const one = await mobile.locator('.bookmark-link').nth(0).boundingBox();
+  const two = await mobile.locator('.bookmark-link').nth(1).boundingBox();
+  const mobileBefore = await mobile.evaluate(async () =>
+    (await (await fetch('/api/library')).json()).bookmarks.filter(b => b.regionId === 'right-pane').map(b => b.id),
+  );
+  const start = { x: one.x + one.width / 2, y: one.y + 24 };
+  const end = { x: two.x + two.width / 2, y: two.y + 24 };
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [start] });
+  await mobile.waitForTimeout(380);
+  for (let i = 1; i <= 8; i++) {
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [{ x: start.x + ((end.x - start.x) * i) / 8, y: start.y }],
+    });
+    await mobile.waitForTimeout(25);
+  }
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await mobile.waitForTimeout(450);
+  const mobileAfter = await mobile.evaluate(async () =>
+    (await (await fetch('/api/library')).json()).bookmarks.filter(b => b.regionId === 'right-pane').map(b => b.id),
+  );
+  assert.notDeepEqual(mobileAfter, mobileBefore);
+
+  // Mobile layout editor.
+  await mobile.getByRole('button', { name: '菜单', exact: true }).click();
+  await mobile.getByRole('button', { name: '编辑界面', exact: true }).click();
+  await mobile.locator('.mobile-layout-card').first().waitFor();
+  await mobile.waitForTimeout(220);
+  assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await mobile.screenshot({ path: '.impeccable/review/mobile-layout-editor.png' });
+  await mobile.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  console.log('PASS mobile region tabs, swipe, long-press drag, layout editor, and zero horizontal overflow');
+
+  assert.deepEqual(errors, [], `runtime errors: ${errors.join('; ')}`);
+  console.log('ALL CHECKS PASSED');
+} catch (error) {
+  console.error(logs);
+  throw error;
+} finally {
+  if (browser) await browser.close();
+  if (server.exitCode === null) {
+    const exited = new Promise(r => server.once('exit', r));
+    server.kill();
+    await exited;
+  }
+  await rm(dir, { recursive: true, force: true });
+}

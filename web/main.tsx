@@ -1,76 +1,614 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createRoot } from 'react-dom/client';
-import { DndContext, DragOverlay, MouseSensor, TouchSensor, KeyboardSensor, useSensor, useSensors, useDroppable, closestCenter, pointerWithin, type DragEndEvent, type DragMoveEvent } from '@dnd-kit/core';
+import {
+  DndContext,
+  DragOverlay,
+  MouseSensor,
+  TouchSensor,
+  KeyboardSensor,
+  useSensor,
+  useSensors,
+  useDroppable,
+  closestCenter,
+  pointerWithin,
+  type CollisionDetection,
+  type DragEndEvent,
+  type DragOverEvent,
+} from '@dnd-kit/core';
 import { SortableContext, useSortable, rectSortingStrategy, sortableKeyboardCoordinates } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Search, Tags, Plus, Settings2, UserRound, ChevronLeft, ChevronRight, X, Bookmark as BookmarkIcon, LoaderCircle, RefreshCw, Ellipsis, Pencil, ArrowLeft } from 'lucide-react';
-import { api, APIError, searchBookmarks, moveBookmark, pageSlice, type Bookmark, type Library, type SaveResult, type SessionBootstrap, type User } from './logic';
+import {
+  Search,
+  Tags,
+  Plus,
+  LayoutGrid,
+  UserRound,
+  ChevronRight,
+  X,
+  Bookmark as BookmarkIcon,
+  LoaderCircle,
+  RefreshCw,
+  Ellipsis,
+  Pencil,
+  ArrowLeft,
+} from 'lucide-react';
+import {
+  api,
+  APIError,
+  applyLayoutPreset,
+  cleanLayoutForSave,
+  cloneLayout,
+  collectPanes,
+  detectPresetId,
+  equalizeAllSplits,
+  equalizeSplitPair,
+  getLayout,
+  groupBookmarksByRegion,
+  materializeBookmarksForLayout,
+  moveBookmarkInRegions,
+  paneDisplayName,
+  removePane,
+  resizeSplitPair,
+  resolveRegionId,
+  searchBookmarks,
+  splitPane,
+  swapPanes,
+  updatePane,
+  upsertBookmarkInRegion,
+  utf8Length,
+  type Bookmark,
+  type LayoutNode,
+  type Library,
+  type PaneNode,
+  type PresetId,
+  type SaveResult,
+  type SessionBootstrap,
+  type SplitDirection,
+  type User,
+} from './logic';
 import { Login, BookmarkEditor, SettingsDialog, AccountDialog, DeleteDialog } from './dialogs';
+import { LayoutEditorBar, MobileLayoutEditor, PaneEditToolbar, SplitDivider } from './layout-editor';
 import './styles.css';
 
-type Dialog = { type: 'add' | 'settings' | 'account' } | { type: 'edit' | 'delete'; bookmark: Bookmark };
+type Dialog =
+  | { type: 'add'; regionId?: string }
+  | { type: 'settings' | 'account' }
+  | { type: 'edit' | 'delete'; bookmark: Bookmark };
+
+const PANE_DROP_PREFIX = 'pane:';
 const supportsPopover = typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
+
 function shortLabel(text: string): string {
   return text.length > 48 ? `${text.slice(0, 48)}…` : text;
 }
+
 function EditOverlayIcon() {
-  return <svg className="site-icon-edit-glyph" viewBox="0 0 28 28" aria-hidden="true">
-    <rect className="edit-frame" x="3.5" y="3.5" width="21" height="21" rx="5.5" strokeWidth="2.1" strokeDasharray="5.8 3.52" strokeLinecap="round" />
-    <path d="M16.9 9.05a1.485 1.485 0 0 1 2.1 2.1l-6.6 6.6-3.05.95.95-3.05 6.6-6.6Z" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-    <path d="m15.4 10.55 2.1 2.1" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
-  </svg>;
+  return (
+    <svg className="site-icon-edit-glyph" viewBox="0 0 28 28" aria-hidden="true">
+      <rect
+        className="edit-frame"
+        x="3.5"
+        y="3.5"
+        width="21"
+        height="21"
+        rx="5.5"
+        strokeWidth="2.1"
+        strokeDasharray="5.8 3.52"
+        strokeLinecap="round"
+      />
+      <path
+        d="M16.9 9.05a1.485 1.485 0 0 1 2.1 2.1l-6.6 6.6-3.05.95.95-3.05 6.6-6.6Z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path d="m15.4 10.55 2.1 2.1" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+    </svg>
+  );
 }
+
 function SiteIcon({ bookmark, editing = false }: { bookmark: Bookmark; editing?: boolean }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [bookmark.icon]);
   const hasImage = Boolean(bookmark.icon && !failed);
-  return <span className={`site-icon ${hasImage ? 'has-image' : 'is-fallback'}`} aria-hidden="true">
-    {hasImage ? <img src={bookmark.icon} alt="" loading="lazy" referrerPolicy="no-referrer" draggable={false} onError={() => setFailed(true)} /> : <span>{bookmark.title.slice(0,1).toLocaleUpperCase()}</span>}
-    {editing ? <span className="site-icon-edit"><EditOverlayIcon /></span> : null}
-  </span>;
+  return (
+    <span className={`site-icon ${hasImage ? 'has-image' : 'is-fallback'}`} aria-hidden="true">
+      {hasImage ? (
+        <img
+          src={bookmark.icon}
+          alt=""
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          draggable={false}
+          onError={() => setFailed(true)}
+        />
+      ) : (
+        <span className="site-icon-letter">{bookmark.title.slice(0, 1).toLocaleUpperCase()}</span>
+      )}
+      {editing ? (
+        <span className="site-icon-edit">
+          <EditOverlayIcon />
+        </span>
+      ) : null}
+    </span>
+  );
 }
-function BookmarkTile({ bookmark, disabled, editMode, canEdit, enterEdit, edit, remove, highlighted, draggingRef }: { bookmark: Bookmark; disabled: boolean; editMode: boolean; canEdit: boolean; enterEdit: () => void; edit: () => void; remove: () => void; highlighted: boolean; draggingRef: React.RefObject<boolean> }) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: bookmark.id, disabled });
+
+function BookmarkTile({
+  bookmark,
+  disabled,
+  editMode,
+  canEdit,
+  preview = false,
+  enterEdit,
+  edit,
+  remove,
+  highlighted,
+  draggingRef,
+}: {
+  bookmark: Bookmark;
+  disabled: boolean;
+  editMode: boolean;
+  canEdit: boolean;
+  preview?: boolean;
+  enterEdit: () => void;
+  edit: () => void;
+  remove: () => void;
+  highlighted: boolean;
+  draggingRef: React.RefObject<boolean>;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: bookmark.id,
+    disabled: disabled || preview,
+  });
   const label = shortLabel(bookmark.title);
-  return <article ref={setNodeRef} data-bookmark-id={bookmark.id} className={`bookmark ${editMode ? 'is-editing' : ''} ${highlighted ? 'highlighted' : ''} ${isDragging ? 'dragging' : ''}`} style={{ transform: CSS.Transform.toString(transform), transition }}>
-    <div className="bookmark-inner" onContextMenu={e => { e.preventDefault(); if (!editMode && canEdit && !draggingRef.current) enterEdit(); }}>
-      {editMode ? <>
-        <button type="button" className="bookmark-link bookmark-edit-trigger" aria-label={`编辑 ${label}`} title={`编辑 ${bookmark.title}`} onClick={edit}>
-          <SiteIcon bookmark={bookmark} editing /><span className="bookmark-title">{bookmark.title}</span>
-        </button>
-        <button type="button" className="bookmark-delete" aria-label={`删除 ${label}`} title={`删除 ${bookmark.title}`} onClick={e => { e.stopPropagation(); remove(); }}>
-          <X size={13} strokeWidth={2.5} aria-hidden="true" />
-        </button>
-      </> : <a className="bookmark-link" href={bookmark.url} target="_blank" rel="noreferrer" title={`${bookmark.title}\n${bookmark.url}`} {...(disabled ? {} : attributes)} {...listeners} role="link" aria-roledescription={disabled ? undefined : '可排序书签'} onClick={e => { if (draggingRef.current) e.preventDefault(); }} onDragStart={e => e.preventDefault()}>
-        <SiteIcon bookmark={bookmark} /><span className="bookmark-title">{bookmark.title}</span>
-      </a>}
-    </div>
-  </article>;
+  if (preview) {
+    return (
+      <article className="bookmark is-preview" aria-hidden="true">
+        <div className="bookmark-inner">
+          <div className="bookmark-link">
+            <SiteIcon bookmark={bookmark} />
+            <span className="bookmark-title">{bookmark.title}</span>
+          </div>
+        </div>
+      </article>
+    );
+  }
+  return (
+    <article
+      ref={setNodeRef}
+      data-bookmark-id={bookmark.id}
+      className={`bookmark ${editMode ? 'is-editing' : ''} ${highlighted ? 'highlighted' : ''} ${isDragging ? 'dragging' : ''}`}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+    >
+      <div
+        className="bookmark-inner"
+        onContextMenu={e => {
+          e.preventDefault();
+          if (!editMode && canEdit && !draggingRef.current) enterEdit();
+        }}
+      >
+        {editMode ? (
+          <>
+            <button
+              type="button"
+              className="bookmark-link bookmark-edit-trigger"
+              aria-label={`编辑 ${label}`}
+              title={`编辑 ${bookmark.title}`}
+              onClick={edit}
+            >
+              <SiteIcon bookmark={bookmark} editing />
+              <span className="bookmark-title">{bookmark.title}</span>
+            </button>
+            <button
+              type="button"
+              className="bookmark-delete"
+              aria-label={`删除 ${label}`}
+              title={`删除 ${bookmark.title}`}
+              onClick={e => {
+                e.stopPropagation();
+                remove();
+              }}
+            >
+              <X size={13} strokeWidth={2.5} aria-hidden="true" />
+            </button>
+          </>
+        ) : (
+          <a
+            className="bookmark-link"
+            href={bookmark.url}
+            target="_blank"
+            rel="noreferrer"
+            title={`${bookmark.title}\n${bookmark.url}`}
+            {...(disabled ? {} : attributes)}
+            {...listeners}
+            role="link"
+            aria-roledescription={disabled ? undefined : '可排序书签'}
+            onClick={e => {
+              if (draggingRef.current) e.preventDefault();
+            }}
+            onDragStart={e => e.preventDefault()}
+          >
+            <SiteIcon bookmark={bookmark} />
+            <span className="bookmark-title">{bookmark.title}</span>
+          </a>
+        )}
+      </div>
+    </article>
+  );
 }
-function Edge({ direction, active }: { direction: 'previous' | 'next'; active: boolean }) {
-  const { setNodeRef, isOver } = useDroppable({ id: `edge-${direction}`, disabled: !active });
-  return <div ref={setNodeRef} className={`drag-edge ${direction} ${active ? 'enabled' : ''} ${isOver ? 'over' : ''}`} aria-hidden="true">{direction === 'previous' ? <ChevronLeft /> : <ChevronRight />}</div>;
-}
+
 function Empty({ filtered, add, clear }: { filtered: boolean; add: () => void; clear: () => void }) {
-  return <div className="empty"><BookmarkIcon size={38} strokeWidth={1.25} /><h2>{filtered ? '还没有找到匹配的收藏' : '给常去的网站，留个位置。'}</h2><p>{filtered ? '试试更短的关键词，或取消部分标签。' : '从一个网址开始。之后直接输入，就能快速找到它。'}</p><button className={filtered ? '' : 'primary'} onClick={filtered ? clear : add}>{filtered ? '清空筛选' : <><Plus size={18} />添加第一个书签</>}</button></div>;
+  return (
+    <div className="empty">
+      <BookmarkIcon size={38} strokeWidth={1.25} />
+      <h2>{filtered ? '还没有找到匹配的收藏' : '给常去的网站，留个位置。'}</h2>
+      <p>{filtered ? '试试更短的关键词，或取消部分标签。' : '从一个网址开始。之后直接输入，就能快速找到它。'}</p>
+      <button className={filtered ? '' : 'primary'} onClick={filtered ? clear : add}>
+        {filtered ? (
+          '清空筛选'
+        ) : (
+          <>
+            <Plus size={18} />
+            添加第一个书签
+          </>
+        )}
+      </button>
+    </div>
+  );
 }
-function Workspace({ user, initialLibrary, signedOut }: { user: User; initialLibrary: Library; signedOut: (notice?: string) => void }) {
-  const [library, setLibrary] = useState<Library>(initialLibrary); const current = useRef<Library>(initialLibrary);
-  const [error, setError] = useState(''); const [conflict, setConflict] = useState(false); const [busy, setBusy] = useState(false); const busyRef = useRef(false);
-  const [query, setQuery] = useState(''); const [inputQuery, setInputQuery] = useState(''); const composing = useRef(false); const [searchFocused, setSearchFocused] = useState(false); const [selected, setSelected] = useState<string[]>([]); const [menuOpen, setMenuOpen] = useState(false); const menuOpenRef = useRef(false); menuOpenRef.current = menuOpen; const [menuView, setMenuView] = useState<'main' | 'tags'>('main'); const [tagQuery, setTagQuery] = useState('');
-  const [page, setPage] = useState(0); const [resultPage, setResultPage] = useState(0); const [dialog, setDialog] = useState<Dialog>(); const [editMode, setEditMode] = useState(false);
-  const dialogOpenRef = useRef(false); dialogOpenRef.current = !!dialog;
+
+function gridStyleForPane(
+  pane: PaneNode,
+  isSingle: boolean,
+  mobile: boolean,
+  desktopDefault: number,
+  mobileDefault: number,
+): { className: string; style: CSSProperties } {
+  if (mobile) {
+    return { className: 'bookmark-grid is-fixed', style: { '--columns': mobileDefault } as CSSProperties };
+  }
+  if (pane.columns && pane.columns >= 2 && pane.columns <= 12) {
+    return { className: 'bookmark-grid is-fixed', style: { '--columns': pane.columns } as CSSProperties };
+  }
+  if (isSingle) {
+    return { className: 'bookmark-grid is-fixed', style: { '--columns': desktopDefault } as CSSProperties };
+  }
+  return { className: 'bookmark-grid is-auto', style: {} };
+}
+
+function RegionPane({
+  pane,
+  index,
+  paneCount,
+  items,
+  totalCount,
+  mobile,
+  filtered,
+  editMode,
+  layoutEditMode,
+  busy,
+  conflict,
+  desktopDefaultCols,
+  mobileDefaultCols,
+  isDropTarget,
+  isDraggingAny,
+  highlight,
+  draggingRef,
+  layoutRoot,
+  swapSourceId,
+  onAddInRegion,
+  onClearFilters,
+  onEnterEdit,
+  onEditBookmark,
+  onDeleteBookmark,
+  onRenamePane,
+  onChangePaneColumns,
+  onSplitPane,
+  onSwapPane,
+  onRemovePane,
+}: {
+  pane: PaneNode;
+  index: number;
+  paneCount: number;
+  items: Bookmark[];
+  totalCount: number;
+  mobile: boolean;
+  filtered: boolean;
+  editMode: boolean;
+  layoutEditMode: boolean;
+  busy: boolean;
+  conflict: boolean;
+  desktopDefaultCols: number;
+  mobileDefaultCols: number;
+  isDropTarget: boolean;
+  isDraggingAny: boolean;
+  highlight: string;
+  draggingRef: React.RefObject<boolean>;
+  layoutRoot: LayoutNode;
+  swapSourceId: string;
+  onAddInRegion: (regionId: string) => void;
+  onClearFilters: () => void;
+  onEnterEdit: () => void;
+  onEditBookmark: (bookmark: Bookmark) => void;
+  onDeleteBookmark: (bookmark: Bookmark) => void;
+  onRenamePane: (paneId: string, title: string) => void;
+  onChangePaneColumns: (paneId: string, columns?: number) => void;
+  onSplitPane: (paneId: string, direction: SplitDirection) => void;
+  onSwapPane: (paneId: string) => void;
+  onRemovePane: (paneId: string) => void;
+}) {
+  const { setNodeRef } = useDroppable({
+    id: `${PANE_DROP_PREFIX}${pane.id}`,
+    disabled: layoutEditMode || editMode || filtered || busy || conflict,
+  });
+  const isSingle = paneCount === 1;
+  const trimmedTitle = pane.title?.trim() || '';
+  const displayName = paneDisplayName(pane, index);
+  const isSwapSource = layoutEditMode && swapSourceId === pane.id;
+  const isSwapCandidate = layoutEditMode && Boolean(swapSourceId) && swapSourceId !== pane.id;
+  const showHeader = !layoutEditMode && !mobile && Boolean(trimmedTitle || (!isSingle && filtered));
+  const showQuickAdd = !layoutEditMode && !mobile && !isSingle && !showHeader && !filtered && !busy && !conflict;
+  const gridMeta = gridStyleForPane(pane, isSingle, mobile, desktopDefaultCols, mobileDefaultCols);
+  const canDrag = !editMode && !filtered && !busy && !conflict && !layoutEditMode;
+
+  return (
+    <section
+      ref={setNodeRef}
+      data-region-id={pane.id}
+      aria-label={displayName}
+      className={[
+        'region-pane',
+        isSingle && !layoutEditMode ? 'is-single' : 'is-multi',
+        layoutEditMode ? 'is-layout-editing' : '',
+        isDropTarget ? 'is-drop-target' : '',
+        isSwapSource ? 'is-swap-source' : '',
+        isSwapCandidate ? 'is-swap-candidate' : '',
+        filtered && !isSingle && items.length === 0 ? 'is-dimmed' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      onClick={
+        isSwapCandidate
+          ? () => {
+              onSwapPane(pane.id);
+            }
+          : undefined
+      }
+    >
+      {layoutEditMode ? (
+        <PaneEditToolbar
+          pane={pane}
+          index={index}
+          root={layoutRoot}
+          paneCount={paneCount}
+          bookmarkCount={totalCount}
+          defaultDesktopColumns={desktopDefaultCols}
+          isSwapSource={isSwapSource}
+          isSwapCandidate={isSwapCandidate}
+          busy={busy}
+          onRename={onRenamePane}
+          onChangeColumns={onChangePaneColumns}
+          onSplit={onSplitPane}
+          onSwap={onSwapPane}
+          onRemove={onRemovePane}
+        />
+      ) : showHeader ? (
+        <header className="region-header">
+          <h2 className="region-title">{trimmedTitle || displayName}</h2>
+          {filtered ? <span className="region-match-count">{items.length}</span> : null}
+          {!filtered && !busy && !conflict ? (
+            <button
+              type="button"
+              className="icon-button region-add-btn"
+              aria-label={`向${displayName}添加书签`}
+              title={`添加到${displayName}`}
+              onClick={() => onAddInRegion(pane.id)}
+            >
+              <Plus size={15} aria-hidden="true" />
+            </button>
+          ) : null}
+        </header>
+      ) : null}
+
+      {showQuickAdd ? (
+        <button
+          type="button"
+          className="icon-button region-quick-add"
+          aria-label={`向${displayName}添加书签`}
+          title={`添加到${displayName}`}
+          onClick={() => onAddInRegion(pane.id)}
+        >
+          <Plus size={15} aria-hidden="true" />
+        </button>
+      ) : null}
+
+      <div className="region-scroll" data-region-scroll={pane.id}>
+        {layoutEditMode ? (
+          items.length ? (
+            <div className={`${gridMeta.className} is-preview-grid`} style={gridMeta.style}>
+              {items.map(bookmark => (
+                <BookmarkTile
+                  key={bookmark.id}
+                  bookmark={bookmark}
+                  disabled
+                  preview
+                  editMode={false}
+                  canEdit={false}
+                  enterEdit={onEnterEdit}
+                  edit={() => {}}
+                  remove={() => {}}
+                  highlighted={false}
+                  draggingRef={draggingRef}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="region-empty is-preview-empty">
+              <span>{isSwapCandidate ? '点击交换到此位置' : '空区域 · 保存后可添加或拖入书签'}</span>
+            </div>
+          )
+        ) : items.length ? (
+          <SortableContext items={items.map(b => b.id)} strategy={rectSortingStrategy}>
+            <div className={gridMeta.className} style={gridMeta.style}>
+              {items.map(bookmark => (
+                <BookmarkTile
+                  key={bookmark.id}
+                  bookmark={bookmark}
+                  disabled={!canDrag}
+                  editMode={editMode}
+                  canEdit={!busy && !conflict}
+                  enterEdit={onEnterEdit}
+                  edit={() => onEditBookmark(bookmark)}
+                  remove={() => onDeleteBookmark(bookmark)}
+                  highlighted={bookmark.id === highlight}
+                  draggingRef={draggingRef}
+                />
+              ))}
+            </div>
+          </SortableContext>
+        ) : isSingle && !mobile ? (
+          <Empty filtered={filtered} add={() => onAddInRegion(pane.id)} clear={onClearFilters} />
+        ) : filtered ? (
+          <div className="region-empty is-filtered">
+            <span>无匹配收藏</span>
+          </div>
+        ) : isSingle ? (
+          <Empty filtered={false} add={() => onAddInRegion(pane.id)} clear={onClearFilters} />
+        ) : (
+          <div className={`region-empty ${isDropTarget && isDraggingAny ? 'is-dropping' : ''}`}>
+            <span>{isDropTarget && isDraggingAny ? '松手放到这个区域' : '此区域暂无书签'}</span>
+            {!isDraggingAny && !busy && !conflict ? (
+              <button type="button" className="text-button" onClick={() => onAddInRegion(pane.id)}>
+                <Plus size={14} aria-hidden="true" />
+                添加书签
+              </button>
+            ) : null}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function Workspace({
+  user,
+  initialLibrary,
+  signedOut,
+}: {
+  user: User;
+  initialLibrary: Library;
+  signedOut: (notice?: string) => void;
+}) {
+  const [library, setLibrary] = useState<Library>(initialLibrary);
+  const current = useRef<Library>(initialLibrary);
+  const [error, setError] = useState('');
+  const [conflict, setConflict] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+
+  const [query, setQuery] = useState('');
+  const [inputQuery, setInputQuery] = useState('');
+  const composing = useRef(false);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuOpenRef = useRef(false);
+  menuOpenRef.current = menuOpen;
+  const [menuView, setMenuView] = useState<'main' | 'tags'>('main');
+  const [tagQuery, setTagQuery] = useState('');
+
+  const [dialog, setDialog] = useState<Dialog>();
+  const dialogOpenRef = useRef(false);
+  dialogOpenRef.current = !!dialog;
+  const [editMode, setEditMode] = useState(false);
+
+  // Live visual layout editor state.
+  const [layoutEditMode, setLayoutEditMode] = useState(false);
+  const [layoutDraft, setLayoutDraft] = useState<LayoutNode>();
+  const [layoutDirty, setLayoutDirty] = useState(false);
+  const [layoutNotice, setLayoutNotice] = useState('');
+  const [swapSourceId, setSwapSourceId] = useState('');
+  const preservedPanesRef = useRef<PaneNode[]>([]);
+  const regionOverridesRef = useRef<Map<string, string>>(new Map());
+
   const [mobile, setMobile] = useState(() => matchMedia('(max-width: 700px)').matches);
-  const [draft, setDraft] = useState<Bookmark[]>(); const draftRef = useRef<Bookmark[] | undefined>(undefined); const [dragID, setDragID] = useState<string>(); const dragging = useRef(false);
-  const [highlight, setHighlight] = useState(''); const searchRef = useRef<HTMLInputElement>(null); const menuRef = useRef<HTMLDivElement>(null); const menuTriggerRef = useRef<HTMLButtonElement>(null); const tagsEntryRef = useRef<HTMLButtonElement>(null); const tagsBackRef = useRef<HTMLButtonElement>(null); const popoverDismissedAt = useRef(0); const surface = useRef<HTMLElement>(null);
-  const edgeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined); const edgeDirection = useRef(''); const pointer = useRef({ x:0, y:0 });
-  const touchStart = useRef<{ x:number; y:number; time:number } | undefined>(undefined); const visiblePageRef = useRef(0); const maxPageRef = useRef(1); const pageStartRef = useRef(0); const dragSourcePage = useRef(0); const keyboardDrag = useRef(false);
-  const sensors = useSensors(useSensor(MouseSensor, { activationConstraint: { distance: 6 } }), useSensor(TouchSensor, { activationConstraint: { delay: 320, tolerance: 7 } }), useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }));
-  const replace = useCallback((next: Library) => { current.current = next; setLibrary(next); }, []);
-  const reload = useCallback(async () => { setError(''); try { replace(await api<Library>('/library')); setConflict(false); } catch (err) { if (err instanceof APIError && err.status === 401) signedOut('登录状态已失效，请重新登录'); else setError((err as Error).message); } }, [replace, signedOut]);
-  useEffect(() => { const media = matchMedia('(max-width: 700px)'); const change = () => setMobile(media.matches); media.addEventListener('change',change); return () => media.removeEventListener('change',change); }, []);
-  // Refresh on returning to the page, never over a pending edit or drag.
-  useEffect(() => { const refresh = () => { if (!busyRef.current && !dialog && !dragging.current && !conflict) void reload(); }; window.addEventListener('focus',refresh); return () => window.removeEventListener('focus',refresh); }, [dialog, conflict, reload]);
+  const [mobileRegionId, setMobileRegionId] = useState(() => collectPanes(getLayout(initialLibrary.settings))[0].id);
+
+  const [draft, setDraft] = useState<Bookmark[]>();
+  const draftRef = useRef<Bookmark[] | undefined>(undefined);
+  const [dragID, setDragID] = useState<string>();
+  const [overRegionId, setOverRegionId] = useState('');
+  const dragSourceRegion = useRef('');
+  const dragging = useRef(false);
+  const keyboardDrag = useRef(false);
+  const touchStart = useRef<{ x: number; y: number; time: number } | undefined>(undefined);
+
+  const [highlight, setHighlight] = useState('');
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
+  const tagsEntryRef = useRef<HTMLButtonElement>(null);
+  const tagsBackRef = useRef<HTMLButtonElement>(null);
+  const popoverDismissedAt = useRef(0);
+  const stageRef = useRef<HTMLElement>(null);
+
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 320, tolerance: 7 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+
+  const replace = useCallback((next: Library) => {
+    current.current = next;
+    setLibrary(next);
+  }, []);
+
+  const reload = useCallback(async () => {
+    setError('');
+    try {
+      replace(await api<Library>('/library'));
+      setConflict(false);
+    } catch (err) {
+      if (err instanceof APIError && err.status === 401) signedOut('登录状态已失效，请重新登录');
+      else setError((err as Error).message);
+    }
+  }, [replace, signedOut]);
+
+  useEffect(() => {
+    const media = matchMedia('(max-width: 700px)');
+    const change = () => setMobile(media.matches);
+    media.addEventListener('change', change);
+    return () => media.removeEventListener('change', change);
+  }, []);
+
+  useEffect(() => () => clearTimeout(highlightTimer.current), []);
+
+  // Refresh on returning to the page, never over a pending edit, layout edit, or drag.
+  useEffect(() => {
+    const refresh = () => {
+      if (!busyRef.current && !dialog && !dragging.current && !conflict && !layoutEditMode) void reload();
+    };
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [dialog, conflict, layoutEditMode, reload]);
+
+  const savedLayout = useMemo(() => getLayout(library.settings), [library.settings]);
+  const activeLayout = layoutEditMode && layoutDraft ? layoutDraft : savedLayout;
+  const panes = useMemo(() => collectPanes(activeLayout), [activeLayout]);
+  const panesRef = useRef<PaneNode[]>(panes);
+  panesRef.current = panes;
+  const paneIndexMap = useMemo(() => new Map(panes.map((p, i) => [p.id, i])), [panes]);
+
+  useEffect(() => {
+    if (!panes.some(p => p.id === mobileRegionId) && panes[0]) {
+      setMobileRegionId(panes[0].id);
+    }
+  }, [panes, mobileRegionId]);
+
   const closeMenu = useCallback((restoreFocus = false) => {
     if (supportsPopover) {
       const el = menuRef.current;
@@ -82,6 +620,7 @@ function Workspace({ user, initialLibrary, signedOut }: { user: User; initialLib
     }
     if (restoreFocus) menuTriggerRef.current?.focus({ preventScroll: true });
   }, []);
+
   useEffect(() => {
     if (supportsPopover || !menuOpen) return;
     const outside = (e: PointerEvent) => {
@@ -91,7 +630,11 @@ function Workspace({ user, initialLibrary, signedOut }: { user: User; initialLib
     document.addEventListener('pointerdown', outside);
     return () => document.removeEventListener('pointerdown', outside);
   }, [menuOpen, closeMenu]);
-  useEffect(() => { if (editMode && (conflict || library.bookmarks.length === 0)) setEditMode(false); }, [editMode, conflict, library.bookmarks.length]);
+
+  useEffect(() => {
+    if (editMode && (conflict || library.bookmarks.length === 0 || layoutEditMode)) setEditMode(false);
+  }, [editMode, conflict, library.bookmarks.length, layoutEditMode]);
+
   useEffect(() => {
     if (!editMode) return;
     let blankDown = false;
@@ -110,8 +653,22 @@ function Workspace({ user, initialLibrary, signedOut }: { user: User; initialLib
     };
     document.addEventListener('pointerdown', onDown, true);
     document.addEventListener('click', onClick);
-    return () => { document.removeEventListener('pointerdown', onDown, true); document.removeEventListener('click', onClick); };
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('click', onClick);
+    };
   }, [editMode]);
+
+  const cancelLayoutEdit = useCallback(() => {
+    setLayoutEditMode(false);
+    setLayoutDraft(undefined);
+    setLayoutDirty(false);
+    setLayoutNotice('');
+    setSwapSourceId('');
+    preservedPanesRef.current = [];
+    regionOverridesRef.current = new Map();
+  }, []);
+
   useEffect(() => {
     const input = (event: KeyboardEvent) => {
       if (dialog || dragging.current || event.defaultPrevented) return;
@@ -125,155 +682,1048 @@ function Workspace({ user, initialLibrary, signedOut }: { user: User; initialLib
           if (!supportsPopover) closeMenu(true);
           return;
         }
-        if (editMode) {
-          if (target === searchRef.current && inputQuery) { setInputQuery(''); setQuery(''); setResultPage(0); return; }
-          setEditMode(false); return;
+        if (layoutEditMode) {
+          if (swapSourceId) {
+            setSwapSourceId('');
+            return;
+          }
+          if (!layoutDirty) {
+            cancelLayoutEdit();
+          } else {
+            setLayoutNotice('有未保存的布局改动，请点击「保存布局」或「取消」。');
+          }
+          return;
         }
-        setInputQuery(''); setQuery(''); setSelected([]); setResultPage(0); setSearchFocused(false); searchRef.current?.blur(); return;
+        if (editMode) {
+          if (target === searchRef.current && inputQuery) {
+            setInputQuery('');
+            setQuery('');
+            return;
+          }
+          setEditMode(false);
+          return;
+        }
+        setInputQuery('');
+        setQuery('');
+        setSelected([]);
+        setSearchFocused(false);
+        searchRef.current?.blur();
+        return;
       }
+      if (layoutEditMode) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (!editable && (event.key.length === 1 || event.key === 'Process' || event.keyCode === 229)) {
-        // Focus before the browser's default text/composition insertion, rather than synthesizing characters.
         if (target.closest('button,a') && (event.key === ' ' || event.key === 'Enter')) return;
         if (isPopoverOpen) closeMenu(false);
         searchRef.current?.focus();
       }
     };
-    window.addEventListener('keydown', input); return () => window.removeEventListener('keydown', input);
-  }, [dialog, editMode, inputQuery, closeMenu]);
-  useEffect(() => () => { clearTimeout(edgeTimer.current); }, []);
+    window.addEventListener('keydown', input);
+    return () => window.removeEventListener('keydown', input);
+  }, [dialog, editMode, layoutEditMode, layoutDirty, swapSourceId, inputQuery, closeMenu, cancelLayoutEdit]);
+
   const save = async (next: Library, inline = false): Promise<SaveResult> => {
     if (busyRef.current || conflict) {
       const msg = '请先刷新最新收藏，再保存修改。';
       if (!inline) setError(msg);
       return { ok: false, error: msg };
     }
-    busyRef.current = true; setBusy(true); if (!inline) setError('');
-    try { replace(await api<Library>('/library','PUT',next)); setError(''); return { ok: true }; }
-    catch (err) {
+    busyRef.current = true;
+    setBusy(true);
+    if (!inline) setError('');
+    try {
+      replace(await api<Library>('/library', 'PUT', next));
+      setError('');
+      return { ok: true };
+    } catch (err) {
       const msg = (err as Error).message;
-      if (err instanceof APIError && err.status === 409) { setConflict(true); setError(msg); }
-      else if (err instanceof APIError && err.status === 401) { signedOut('登录状态已失效，请重新登录'); }
-      else if (!inline) { setError(msg); }
+      if (err instanceof APIError && err.status === 409) {
+        setConflict(true);
+        setError(msg);
+      } else if (err instanceof APIError && err.status === 401) {
+        signedOut('登录状态已失效，请重新登录');
+      } else if (!inline) {
+        setError(msg);
+      }
       return { ok: false, error: msg };
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
     }
-    finally { busyRef.current = false; setBusy(false); }
   };
-  const bookmarks = draft || library?.bookmarks || [];
-  const allTags = useMemo(() => [...new Set((library?.bookmarks || []).flatMap(b => b.tags))].sort((a,b) => a.localeCompare(b,'zh-CN')), [library?.bookmarks]);
-  const filtered = !!query.trim() || !!selected.length;
-  const results = useMemo(() => searchBookmarks(bookmarks,query,selected),[bookmarks,query,selected]);
-  const grid = library?.settings[mobile ? 'mobile' : 'desktop'] || { columns:mobile ? 4 : 8, rows:4 };
-  const capacity = grid.columns * grid.rows;
-  const items = filtered ? results : bookmarks;
-  const pages = Math.max(1,Math.ceil(items.length/capacity)); const activePage = Math.min(filtered ? resultPage : page,pages-1);
-  visiblePageRef.current = activePage; maxPageRef.current = pages; pageStartRef.current = activePage * capacity;
-  const visible = pageSlice(items,activePage,grid);
-  const changePage = (next: number) => { const bounded = Math.max(0,Math.min(next,pages-1)); if (filtered) setResultPage(bounded); else setPage(bounded); };
-  const clearFilters = () => { setInputQuery(''); setQuery(''); setSelected([]); setResultPage(0); };
-  const locate = (id: string) => { clearFilters(); const index = current.current?.bookmarks.findIndex(b => b.id === id) ?? -1; if (index >= 0) { setPage(Math.floor(index/capacity)); setHighlight(id); setTimeout(() => setHighlight(''),2500); } };
-  function stopEdge() { clearTimeout(edgeTimer.current); edgeTimer.current = undefined; edgeDirection.current = ''; }
-  function dragMove(event: DragMoveEvent) {
-    const activator = event.activatorEvent; const touch = 'touches' in activator ? (activator as TouchEvent).touches[0] : undefined;
-    const mouse = activator as MouseEvent;
-    const x = (touch?.clientX ?? mouse.clientX ?? 0) + event.delta.x; const y = (touch?.clientY ?? mouse.clientY ?? 0) + event.delta.y; pointer.current = { x,y };
-    if (keyboardDrag.current) return;
-    const rect = surface.current?.getBoundingClientRect(); if (!rect) return;
-    if (x < rect.left - 16 || x > rect.right + 16 || y < rect.top || y > rect.bottom) { stopEdge(); return; }
-    const direction = x < rect.left + 44 ? 'previous' : x > rect.right - 44 ? 'next' : '';
-    if (!direction || (direction === 'previous' && visiblePageRef.current === 0) || (direction === 'next' && visiblePageRef.current >= maxPageRef.current - 1)) { stopEdge(); return; }
-    if (edgeDirection.current === direction) return;
-    stopEdge(); edgeDirection.current = direction;
-    const flip = () => {
-      const step = direction === 'next' ? 1 : -1; const nextPage = Math.max(0,Math.min(visiblePageRef.current + step,maxPageRef.current-1));
-      if (nextPage === visiblePageRef.current) return;
-      visiblePageRef.current = nextPage; setPage(nextPage);
-      if (draftRef.current) { const next = moveBookmark(draftRef.current,String(event.active.id),nextPage * capacity); draftRef.current = next; setDraft(next); }
-      edgeTimer.current = setTimeout(flip,800);
-    };
-    edgeTimer.current = setTimeout(flip,650);
-  }
-  async function dragEnd(event: DragEndEvent) {
-    stopEdge(); setDragID(undefined); setTimeout(() => { dragging.current = false; },150);
-    const old = current.current; if (!old) return;
+
+  const previewMaterialized = useMemo(() => {
+    if (!layoutEditMode || !layoutDraft) return null;
+    return materializeBookmarksForLayout(library.bookmarks, layoutDraft, regionOverridesRef.current);
+  }, [layoutEditMode, layoutDraft, library.bookmarks]);
+
+  const bookmarks = layoutEditMode && previewMaterialized ? previewMaterialized.bookmarks : draft || library.bookmarks;
+  const grouped = useMemo(() => groupBookmarksByRegion(bookmarks, panes), [bookmarks, panes]);
+  const paneCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const pane of panes) map.set(pane.id, grouped.get(pane.id)?.length || 0);
+    return map;
+  }, [panes, grouped]);
+
+  const allTags = useMemo(
+    () => [...new Set(library.bookmarks.flatMap(b => b.tags))].sort((a, b) => a.localeCompare(b, 'zh-CN')),
+    [library.bookmarks],
+  );
+  const filtered = !layoutEditMode && (!!query.trim() || !!selected.length);
+  const results = useMemo(
+    () => (filtered ? searchBookmarks(bookmarks, query, selected) : bookmarks),
+    [filtered, bookmarks, query, selected],
+  );
+  const filteredByRegion = useMemo(() => {
+    if (!filtered) return grouped;
+    const map = new Map<string, Bookmark[]>();
+    for (const pane of panes) {
+      map.set(pane.id, searchBookmarks(grouped.get(pane.id) || [], query, selected));
+    }
+    return map;
+  }, [filtered, grouped, panes, query, selected]);
+
+  const clearFilters = () => {
+    setInputQuery('');
+    setQuery('');
+    setSelected([]);
+  };
+
+  const locate = useCallback((id: string) => {
+    setInputQuery('');
+    setQuery('');
+    setSelected([]);
+    const latestPanes = collectPanes(getLayout(current.current.settings));
+    const found = current.current.bookmarks.find(b => b.id === id);
+    if (found) {
+      setMobileRegionId(resolveRegionId(found, latestPanes));
+    }
+    setHighlight(id);
+    clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => setHighlight(''), 2500);
+    requestAnimationFrame(() => {
+      const escaped = typeof globalThis.CSS?.escape === 'function' ? globalThis.CSS.escape(id) : id.replaceAll('"', '\\"');
+      const target = document.querySelector<HTMLElement>(`[data-bookmark-id="${escaped}"]`);
+      if (!target) return;
+      const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' });
+    });
+  }, []);
+
+  // Layout editor handlers.
+  const syncPreservedPanes = (node: LayoutNode) => {
+    const byId = new Map(preservedPanesRef.current.map(p => [p.id, p]));
+    for (const pane of collectPanes(node)) {
+      byId.set(pane.id, { ...pane });
+    }
+    preservedPanesRef.current = [...byId.values()];
+  };
+
+  const enterLayoutEdit = () => {
+    clearFilters();
+    setEditMode(false);
+    const initial = cloneLayout(savedLayout);
+    const initialPanes = collectPanes(initial);
+    preservedPanesRef.current = initialPanes.map(p => ({ ...p }));
+    regionOverridesRef.current = new Map(
+      current.current.bookmarks.map(b => [b.id, resolveRegionId(b, initialPanes)]),
+    );
+    setLayoutDraft(initial);
+    setLayoutDirty(false);
+    setLayoutNotice('');
+    setSwapSourceId('');
+    setLayoutEditMode(true);
+  };
+
+  const handleSelectPreset = (presetId: PresetId) => {
+    if (!layoutDraft) return;
+    syncPreservedPanes(layoutDraft);
+    const next = applyLayoutPreset(presetId, layoutDraft, preservedPanesRef.current);
+    const nextPanes = collectPanes(next);
+    const validIds = new Set(nextPanes.map(p => p.id));
+    let displaced = 0;
+    for (const bookmark of current.current.bookmarks) {
+      const preferred = regionOverridesRef.current.get(bookmark.id) ?? bookmark.regionId ?? nextPanes[0].id;
+      if (!validIds.has(preferred)) displaced++;
+    }
+    setLayoutDraft(next);
+    setLayoutDirty(true);
+    setSwapSourceId('');
+    setLayoutNotice(
+      displaced > 0
+        ? `已将多余区域的 ${displaced} 个书签暂移至「${paneDisplayName(nextPanes[0], 0)}」，保存后生效。`
+        : '',
+    );
+  };
+
+  const handleSplitPane = (paneId: string, direction: SplitDirection) => {
+    if (!layoutDraft) return;
+    const res = splitPane(layoutDraft, paneId, direction);
+    if (!res.createdId) return;
+    syncPreservedPanes(res.layout);
+    setLayoutDraft(res.layout);
+    setLayoutDirty(true);
+    setSwapSourceId('');
+    setLayoutNotice('');
+  };
+
+  const handleRemovePane = (paneId: string) => {
+    if (!layoutDraft) return;
+    const oldPanes = collectPanes(layoutDraft);
+    const oldIdx = oldPanes.findIndex(p => p.id === paneId);
+    const oldName = oldIdx >= 0 ? paneDisplayName(oldPanes[oldIdx], oldIdx) : '该区域';
+    const currentGroups = groupBookmarksByRegion(
+      materializeBookmarksForLayout(current.current.bookmarks, layoutDraft, regionOverridesRef.current).bookmarks,
+      oldPanes,
+    );
+    const count = currentGroups.get(paneId)?.length || 0;
+    const res = removePane(layoutDraft, paneId);
+    if (!res) return;
+    const nextOverrides = new Map(regionOverridesRef.current);
+    for (const [bId, rId] of nextOverrides) {
+      if (rId === paneId) nextOverrides.set(bId, res.fallbackId);
+    }
+    regionOverridesRef.current = nextOverrides;
+    preservedPanesRef.current = preservedPanesRef.current.filter(p => p.id !== paneId);
+    const nextPanes = collectPanes(res.layout);
+    const targetIdx = nextPanes.findIndex(p => p.id === res.fallbackId);
+    const targetName = targetIdx >= 0 ? paneDisplayName(nextPanes[targetIdx], targetIdx) : paneDisplayName(nextPanes[0], 0);
+    setLayoutDraft(res.layout);
+    setLayoutDirty(true);
+    setSwapSourceId('');
+    setLayoutNotice(count > 0 ? `已将「${oldName}」的 ${count} 个书签暂移至「${targetName}」，保存后生效。` : '');
+  };
+
+  const handleRenamePane = (paneId: string, title: string) => {
+    if (!layoutDraft) return;
+    const next = updatePane(layoutDraft, paneId, { title });
+    syncPreservedPanes(next);
+    setLayoutDraft(next);
+    setLayoutDirty(true);
+  };
+
+  const handleChangePaneColumns = (paneId: string, columns?: number) => {
+    if (!layoutDraft) return;
+    const next = updatePane(layoutDraft, paneId, { columns });
+    syncPreservedPanes(next);
+    setLayoutDraft(next);
+    setLayoutDirty(true);
+  };
+
+  const handleResizePair = (splitId: string, index: number, desiredFirst: number, snap: boolean) => {
+    setLayoutDraft(prev => (prev ? resizeSplitPair(prev, splitId, index, desiredFirst, snap) : prev));
+    setLayoutDirty(true);
+  };
+
+  const handleEqualizePair = (splitId: string, index: number) => {
+    setLayoutDraft(prev => (prev ? equalizeSplitPair(prev, splitId, index) : prev));
+    setLayoutDirty(true);
+  };
+
+  const handleEqualizeAll = () => {
+    if (!layoutDraft) return;
+    setLayoutDraft(equalizeAllSplits(layoutDraft));
+    setLayoutDirty(true);
+    setLayoutNotice('已将所有分割区域均分。');
+  };
+
+  const handleSwapPane = (paneId: string) => {
+    if (!layoutDraft) return;
+    if (!swapSourceId) {
+      setSwapSourceId(paneId);
+      setLayoutNotice('');
+      return;
+    }
+    if (swapSourceId === paneId) {
+      setSwapSourceId('');
+      return;
+    }
+    setLayoutDraft(swapPanes(layoutDraft, swapSourceId, paneId));
+    setSwapSourceId('');
+    setLayoutDirty(true);
+  };
+
+  const handleSwapPair = (aId: string, bId: string) => {
+    if (!layoutDraft) return;
+    setLayoutDraft(swapPanes(layoutDraft, aId, bId));
+    setLayoutDirty(true);
+  };
+
+  const handleSaveLayout = async () => {
+    if (!layoutDraft) return;
+    const cleaned = cleanLayoutForSave(layoutDraft);
+    for (const pane of collectPanes(cleaned)) {
+      if (pane.title && utf8Length(pane.title) > 120) {
+        setError(`区域「${pane.title}」名称超过 120 字节，请缩短后再保存。`);
+        return;
+      }
+    }
+    const old = current.current;
+    const materialized = materializeBookmarksForLayout(old.bookmarks, cleaned, regionOverridesRef.current);
+    const res = await save({
+      ...old,
+      bookmarks: materialized.bookmarks,
+      settings: { ...old.settings, layout: cleaned },
+    });
+    if (res.ok) {
+      cancelLayoutEdit();
+    }
+  };
+
+  // Drag-and-drop collision detection supporting intra-region sorting & empty/cross-region drops.
+  const collisionDetection = useCallback<CollisionDetection>(args => {
+    const pointerHits = pointerWithin(args);
+    const itemHits = pointerHits.filter(hit => !String(hit.id).startsWith(PANE_DROP_PREFIX));
+    if (itemHits.length) return itemHits;
+    const paneHit = pointerHits.find(hit => String(hit.id).startsWith(PANE_DROP_PREFIX));
+    if (paneHit) {
+      const regionId = String(paneHit.id).slice(PANE_DROP_PREFIX.length);
+      const list = draftRef.current || current.current.bookmarks;
+      const inRegion = new Set(
+        list.filter(b => resolveRegionId(b, panesRef.current) === regionId).map(b => b.id),
+      );
+      if (inRegion.size > 0) {
+        const scoped = args.droppableContainers.filter(c => inRegion.has(String(c.id)));
+        const nearest = closestCenter({ ...args, droppableContainers: scoped });
+        if (nearest.length) {
+          const hitContainer = args.droppableContainers.find(c => c.id === nearest[0].id);
+          const rect = hitContainer?.rect.current;
+          if (args.pointerCoordinates && rect && args.pointerCoordinates.y > rect.bottom + 14) {
+            return [paneHit];
+          }
+          return nearest;
+        }
+      }
+      return [paneHit];
+    }
+    return closestCenter(args);
+  }, []);
+
+  const handleDragOver = (event: DragOverEvent) => {
+    const { active, over } = event;
+    if (!over) {
+      setOverRegionId('');
+      return;
+    }
+    const list = draftRef.current || current.current.bookmarks;
+    const activeId = String(active.id);
+    const overId = String(over.id);
+    const activeItem = list.find(b => b.id === activeId);
+    if (!activeItem) return;
+    const activeRegion = resolveRegionId(activeItem, panesRef.current);
+    let targetRegion = '';
+    let overBookmarkId: string | null = null;
+    if (overId.startsWith(PANE_DROP_PREFIX)) {
+      targetRegion = overId.slice(PANE_DROP_PREFIX.length);
+    } else {
+      const overItem = list.find(b => b.id === overId);
+      if (!overItem) return;
+      targetRegion = resolveRegionId(overItem, panesRef.current);
+      overBookmarkId = overId;
+    }
+    setOverRegionId(targetRegion);
+    if (activeRegion === targetRegion) return;
+
+    const translated = active.rect.current.translated;
+    const overRect = over.rect;
+    const insertAfter = Boolean(
+      overBookmarkId &&
+        translated &&
+        overRect &&
+        translated.left + translated.width / 2 > overRect.left + overRect.width / 2,
+    );
+    const next = moveBookmarkInRegions(list, activeId, targetRegion, overBookmarkId, panesRef.current, insertAfter);
+    if (next !== list) {
+      draftRef.current = next;
+      setDraft(next);
+    }
+  };
+
+  const handleDragEnd = async (event: DragEndEvent) => {
+    setDragID(undefined);
+    setOverRegionId('');
+    setTimeout(() => {
+      dragging.current = false;
+    }, 150);
+    const old = current.current;
+    const activeId = String(event.active.id);
     let next = draftRef.current || old.bookmarks;
-    const rect = surface.current?.getBoundingClientRect();
-    const inside = keyboardDrag.current || (rect && pointer.current.x >= rect.left - 16 && pointer.current.x <= rect.right + 16 && pointer.current.y >= rect.top && pointer.current.y <= rect.bottom);
-    if (!inside) { setPage(dragSourcePage.current); setDraft(undefined); draftRef.current = undefined; return; }
-    if (event.over && !String(event.over.id).startsWith('edge-')) { const index = next.findIndex(b => b.id === event.over!.id); if (index >= 0) next = moveBookmark(next,String(event.active.id),index); }
-    else if (visiblePageRef.current !== dragSourcePage.current) next = moveBookmark(next,String(event.active.id),pageStartRef.current);
-    if (next.some((b,i) => b.id !== old.bookmarks[i]?.id)) { setDraft(next); const res = await save({ ...old, bookmarks:next }); if (!res.ok) setPage(dragSourcePage.current); }
-    setDraft(undefined); draftRef.current = undefined;
+    if (!event.over && !keyboardDrag.current) {
+      setDraft(undefined);
+      draftRef.current = undefined;
+      return;
+    }
+    if (event.over) {
+      const overId = String(event.over.id);
+      if (overId.startsWith(PANE_DROP_PREFIX)) {
+        const targetRegion = overId.slice(PANE_DROP_PREFIX.length);
+        next = moveBookmarkInRegions(next, activeId, targetRegion, null, panesRef.current);
+      } else if (overId !== activeId) {
+        const overItem = next.find(b => b.id === overId);
+        if (overItem) {
+          const targetRegion = resolveRegionId(overItem, panesRef.current);
+          next = moveBookmarkInRegions(next, activeId, targetRegion, overId, panesRef.current);
+        }
+      }
+    }
+    const changed =
+      next.length !== old.bookmarks.length ||
+      next.some(
+        (b, i) =>
+          b.id !== old.bookmarks[i]?.id ||
+          resolveRegionId(b, panesRef.current) !== resolveRegionId(old.bookmarks[i], panesRef.current),
+      );
+    if (changed) {
+      const normalizedNext = old.settings.layout
+        ? next.map(b => ({ ...b, regionId: resolveRegionId(b, panesRef.current) }))
+        : next;
+      setDraft(normalizedNext);
+      await save({ ...old, bookmarks: normalizedNext });
+    }
+    setDraft(undefined);
+    draftRef.current = undefined;
+  };
+
+  async function saveBookmark(bookmark: Bookmark, targetRegionId: string, position: number): Promise<SaveResult> {
+    const old = current.current;
+    const latestPanes = collectPanes(getLayout(old.settings));
+    const next = upsertBookmarkInRegion(old.bookmarks, bookmark, targetRegionId, position, latestPanes);
+    const finalBookmarks = old.settings.layout
+      ? next
+      : next.map(b => {
+          const copy = { ...b };
+          if (copy.regionId === 'main') delete copy.regionId;
+          return copy;
+        });
+    const res = await save({ ...old, bookmarks: finalBookmarks }, true);
+    if (res.ok) locate(bookmark.id);
+    return res;
   }
-  async function saveBookmark(bookmark: Bookmark, position = 0): Promise<SaveResult> {
-    const old = current.current; const existing = old.bookmarks.findIndex(b => b.id === bookmark.id);
-    let next = existing < 0 ? [...old.bookmarks,bookmark] : old.bookmarks.map(b => b.id === bookmark.id ? bookmark : b);
-    next = moveBookmark(next,bookmark.id,position); const res = await save({ ...old,bookmarks:next }, true); if (res.ok) locate(bookmark.id); return res;
-  }
+
+  const desktopDefaultCols = library.settings.desktop.columns || 8;
+  const mobileDefaultCols = library.settings.mobile.columns || 4;
   const activeBookmark = bookmarks.find(b => b.id === dragID);
-  const pageNumbers = Array.from({length:pages},(_,i)=>i).filter(i => pages<=9 || i===0 || i===pages-1 || Math.abs(i-activePage)<=2);
-  const searchExpanded = searchFocused || Boolean(inputQuery);
-  const showMeta = filtered || editMode || busy;
-  return <div className="app-shell">
-    <header className="topbar">
-      <div className={`searchbox ${searchExpanded ? 'is-expanded' : ''}`} role="search" onPointerDown={e => { if (searchExpanded && e.target !== searchRef.current && !(e.target as HTMLElement).closest('button')) { e.preventDefault(); searchRef.current?.focus(); } }}>
-        <Search size={18} strokeWidth={1.85} aria-hidden="true" />
-        <input ref={searchRef} value={inputQuery} aria-label="搜索收藏" placeholder="搜索收藏" title={searchExpanded ? undefined : '搜索收藏'} onFocus={() => setSearchFocused(true)} onBlur={() => setSearchFocused(false)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={e => { composing.current = false; setInputQuery(e.currentTarget.value); setQuery(e.currentTarget.value); setResultPage(0); }} onChange={e => { setInputQuery(e.target.value); if (!composing.current) { setQuery(e.target.value); setResultPage(0); } }} autoComplete="off" spellCheck={false} />
-        {inputQuery ? <button type="button" className="icon-button search-clear" aria-label="清空搜索" onPointerDown={e => e.preventDefault()} onClick={() => { setInputQuery(''); setQuery(''); setResultPage(0); searchRef.current?.focus(); }}><X size={15} /></button> : null}
-      </div>
-      <div className="menu-anchor">
-        <button ref={menuTriggerRef} type="button" className={`icon-button menu-trigger ${menuOpen ? 'is-open' : ''}`} aria-label="菜单" title="菜单" aria-expanded={menuOpen} aria-controls="topbar-menu" popoverTarget={supportsPopover ? 'topbar-menu' : undefined} onClick={supportsPopover ? undefined : () => setMenuOpen(prev => { const next = !prev; if (!next) { setMenuView('main'); setTagQuery(''); } return next; })}>
-          <Ellipsis size={19} strokeWidth={1.85} aria-hidden="true" />
-          {selected.length > 0 ? <span className="menu-badge-dot" aria-hidden="true" /> : null}
-        </button>
-        <div id="topbar-menu" ref={menuRef} popover="auto" data-open={!supportsPopover && menuOpen ? 'true' : undefined} className={`topbar-popover ${menuView === 'tags' ? 'is-tags' : ''}`} aria-label={menuView === 'tags' ? '按标签筛选' : '菜单'} onToggle={e => { const open = (e.nativeEvent as ToggleEvent).newState === 'open'; setMenuOpen(open); if (!open) { popoverDismissedAt.current = performance.now(); setMenuView('main'); setTagQuery(''); } }}>
-          {menuView === 'main' ? <div className="menu-list">
-            <button type="button" className="menu-item menu-item-primary" disabled={busy || conflict} onClick={() => { closeMenu(true); setDialog({ type: 'add' }); }}><Plus size={16} aria-hidden="true" /><span>添加书签</span></button>
-            <button ref={tagsEntryRef} type="button" className="menu-item" onClick={() => { setMenuView('tags'); queueMicrotask(() => tagsBackRef.current?.focus({ preventScroll: true })); }}><Tags size={16} aria-hidden="true" /><span>标签筛选</span><span className="menu-trail">{selected.length ? <span className="menu-count">{selected.length}</span> : null}<ChevronRight size={15} aria-hidden="true" /></span></button>
-            <button type="button" className="menu-item" disabled={busy || conflict || bookmarks.length === 0} onClick={() => { closeMenu(true); setEditMode(prev => !prev); }}><Pencil size={16} aria-hidden="true" /><span>{editMode ? '完成编辑' : '编辑书签'}</span></button>
-            <hr className="menu-sep" />
-            <button type="button" className="menu-item" disabled={busy || conflict} onClick={() => { closeMenu(true); setDialog({ type: 'settings' }); }}><Settings2 size={16} aria-hidden="true" /><span>布局设置</span></button>
-            <button type="button" className="menu-item" onClick={() => { closeMenu(true); setDialog({ type: 'account' }); }}><UserRound size={16} aria-hidden="true" /><span>账号</span><span className="menu-meta">{user.username}</span></button>
-          </div> : <div className="tag-panel">
-            <div className="panel-title">
-              <button ref={tagsBackRef} type="button" className="icon-button panel-icon-btn" onClick={() => { setMenuView('main'); setTagQuery(''); queueMicrotask(() => tagsEntryRef.current?.focus({ preventScroll: true })); }} aria-label="返回菜单"><ArrowLeft size={16} /></button>
-              <strong>按标签筛选</strong>
-              <button type="button" className="icon-button panel-icon-btn" onClick={() => closeMenu(true)} aria-label="关闭标签面板"><X size={16} /></button>
+  const searchExpanded = !layoutEditMode && (searchFocused || Boolean(inputQuery));
+  const showMeta = !layoutEditMode && (filtered || editMode || busy);
+  const activePreset = layoutDraft ? detectPresetId(layoutDraft) : 'custom';
+  const swapSourceIdx = swapSourceId ? panes.findIndex(p => p.id === swapSourceId) : -1;
+  const swapSourceName = swapSourceIdx >= 0 ? paneDisplayName(panes[swapSourceIdx], swapSourceIdx) : '';
+
+  const renderNode = (node: LayoutNode): React.ReactNode => {
+    if (node.type === 'pane') {
+      const idx = paneIndexMap.get(node.id) ?? 0;
+      const paneItems = filtered ? filteredByRegion.get(node.id) || [] : grouped.get(node.id) || [];
+      return (
+        <RegionPane
+          key={node.id}
+          pane={node}
+          index={idx}
+          paneCount={panes.length}
+          items={paneItems}
+          totalCount={paneCounts.get(node.id) || 0}
+          mobile={mobile}
+          filtered={filtered}
+          editMode={editMode}
+          layoutEditMode={layoutEditMode}
+          busy={busy}
+          conflict={conflict}
+          desktopDefaultCols={desktopDefaultCols}
+          mobileDefaultCols={mobileDefaultCols}
+          isDropTarget={Boolean(dragID && overRegionId === node.id && dragSourceRegion.current !== node.id)}
+          isDraggingAny={Boolean(dragID)}
+          highlight={highlight}
+          draggingRef={dragging}
+          layoutRoot={activeLayout}
+          swapSourceId={swapSourceId}
+          onAddInRegion={regionId => setDialog({ type: 'add', regionId })}
+          onClearFilters={clearFilters}
+          onEnterEdit={() => setEditMode(true)}
+          onEditBookmark={bookmark => setDialog({ type: 'edit', bookmark })}
+          onDeleteBookmark={bookmark => setDialog({ type: 'delete', bookmark })}
+          onRenamePane={handleRenamePane}
+          onChangePaneColumns={handleChangePaneColumns}
+          onSplitPane={handleSplitPane}
+          onSwapPane={handleSwapPane}
+          onRemovePane={handleRemovePane}
+        />
+      );
+    }
+    return (
+      <div
+        key={node.id}
+        data-split-id={node.id}
+        className={`split-group is-${node.direction} ${layoutEditMode ? 'is-editing' : ''}`}
+      >
+        {node.children.map((child, i) => (
+          <Fragment key={child.id}>
+            <div className="split-slot" style={{ flex: `${node.sizes[i]} 1 0%` }}>
+              {renderNode(child)}
             </div>
-            {allTags.length > 12 && <input aria-label="查找标签" placeholder="查找标签" value={tagQuery} onChange={e => setTagQuery(e.target.value)} />}
-            <div className="tag-list">{allTags.filter(t => t.toLocaleLowerCase().includes(tagQuery.toLocaleLowerCase())).map(tag => <button type="button" className="tag-chip" key={tag} aria-pressed={selected.includes(tag)} onClick={() => { setSelected(prev => prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]); setResultPage(0); }}>{tag}</button>)}{!allTags.length && <p className="subtle">编辑书签时添加标签，就会显示在这里。</p>}</div>
-            <footer className="tag-panel-footer"><small>多个标签匹配任意一个</small><button type="button" className="text-button" onClick={() => { setSelected([]); setTagQuery(''); }}>清空</button></footer>
-          </div>}
-        </div>
+            {layoutEditMode && i < node.children.length - 1 ? (
+              <SplitDivider
+                splitId={node.id}
+                index={i}
+                direction={node.direction}
+                firstSize={node.sizes[i]}
+                secondSize={node.sizes[i + 1]}
+                onResize={handleResizePair}
+                onEqualize={handleEqualizePair}
+              />
+            ) : null}
+          </Fragment>
+        ))}
       </div>
-    </header>
-    {error && <div className="error-banner" role="alert"><span>{error}</span><button type="button" onClick={() => void reload()} disabled={busy}><RefreshCw size={15}/>刷新收藏</button><button type="button" className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}><X size={16}/></button></div>}
-    <div className={`collection-meta ${showMeta ? 'is-visible' : ''}`}>
-      {filtered ? <><span>找到 {results.length} 个收藏</span>{selected.map(tag => <button key={tag} type="button" className="active-tag-chip" aria-label={`移除标签 ${tag}`} onClick={() => { setSelected(prev => prev.filter(t => t !== tag)); setResultPage(0); }}><span>{tag}</span><X size={12} aria-hidden="true" /></button>)}<button type="button" className="text-button" onClick={clearFilters}>{selected.length ? '清空筛选' : '清空搜索'}</button></> : null}
-      {editMode ? <span className="edit-mode-bar" role="status"><span>{mobile ? '编辑模式 · 点空白退出' : '编辑模式 · 点击图标修改，点击空白退出'}</span><button type="button" className="text-button" onClick={() => setEditMode(false)}>完成</button></span> : null}
-      {busy ? <span className="save-status" role="status">保存中…</span> : null}
+    );
+  };
+
+  const activeMobileIdx = Math.max(
+    0,
+    panes.findIndex(p => p.id === mobileRegionId),
+  );
+  const activeMobilePane = panes[activeMobileIdx] || panes[0];
+
+  const defaultAddRegionId = mobile ? activeMobilePane?.id : panes[0]?.id;
+
+  return (
+    <div className={`app-shell ${panes.length > 1 || layoutEditMode ? 'is-multi-region' : ''}`}>
+      <header className="topbar">
+        <div
+          className={`searchbox ${searchExpanded ? 'is-expanded' : ''} ${layoutEditMode ? 'is-hidden' : ''}`}
+          role="search"
+          aria-hidden={layoutEditMode || undefined}
+          onPointerDown={e => {
+            if (
+              !layoutEditMode &&
+              searchExpanded &&
+              e.target !== searchRef.current &&
+              !(e.target as HTMLElement).closest('button')
+            ) {
+              e.preventDefault();
+              searchRef.current?.focus();
+            }
+          }}
+        >
+          <Search size={18} strokeWidth={1.85} aria-hidden="true" />
+          <input
+            ref={searchRef}
+            tabIndex={layoutEditMode ? -1 : 0}
+            value={inputQuery}
+            aria-label="搜索收藏"
+            placeholder="搜索收藏"
+            title={searchExpanded ? undefined : '搜索收藏'}
+            onFocus={() => setSearchFocused(true)}
+            onBlur={() => setSearchFocused(false)}
+            onCompositionStart={() => {
+              composing.current = true;
+            }}
+            onCompositionEnd={e => {
+              composing.current = false;
+              setInputQuery(e.currentTarget.value);
+              setQuery(e.currentTarget.value);
+            }}
+            onChange={e => {
+              setInputQuery(e.target.value);
+              if (!composing.current) {
+                setQuery(e.target.value);
+              }
+            }}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          {inputQuery ? (
+            <button
+              type="button"
+              className="icon-button search-clear"
+              aria-label="清空搜索"
+              onPointerDown={e => e.preventDefault()}
+              onClick={() => {
+                setInputQuery('');
+                setQuery('');
+                searchRef.current?.focus();
+              }}
+            >
+              <X size={15} />
+            </button>
+          ) : null}
+        </div>
+        <div className="menu-anchor">
+          <button
+            ref={menuTriggerRef}
+            type="button"
+            className={`icon-button menu-trigger ${menuOpen ? 'is-open' : ''}`}
+            aria-label="菜单"
+            title="菜单"
+            aria-expanded={menuOpen}
+            aria-controls="topbar-menu"
+            popoverTarget={supportsPopover ? 'topbar-menu' : undefined}
+            onClick={
+              supportsPopover
+                ? undefined
+                : () =>
+                    setMenuOpen(prev => {
+                      const next = !prev;
+                      if (!next) {
+                        setMenuView('main');
+                        setTagQuery('');
+                      }
+                      return next;
+                    })
+            }
+          >
+            <Ellipsis size={19} strokeWidth={1.85} aria-hidden="true" />
+            {selected.length > 0 ? <span className="menu-badge-dot" aria-hidden="true" /> : null}
+          </button>
+          <div
+            id="topbar-menu"
+            ref={menuRef}
+            popover="auto"
+            data-open={!supportsPopover && menuOpen ? 'true' : undefined}
+            className={`topbar-popover ${menuView === 'tags' ? 'is-tags' : ''}`}
+            aria-label={menuView === 'tags' ? '按标签筛选' : '菜单'}
+            onToggle={e => {
+              const open = (e.nativeEvent as ToggleEvent).newState === 'open';
+              setMenuOpen(open);
+              if (!open) {
+                popoverDismissedAt.current = performance.now();
+                setMenuView('main');
+                setTagQuery('');
+              }
+            }}
+          >
+            {menuView === 'main' ? (
+              <div className="menu-list">
+                <button
+                  type="button"
+                  className="menu-item menu-item-primary"
+                  disabled={busy || conflict || layoutEditMode}
+                  onClick={() => {
+                    closeMenu(true);
+                    setDialog({ type: 'add', regionId: defaultAddRegionId });
+                  }}
+                >
+                  <Plus size={16} aria-hidden="true" />
+                  <span>添加书签</span>
+                </button>
+                <button
+                  ref={tagsEntryRef}
+                  type="button"
+                  className="menu-item"
+                  disabled={layoutEditMode}
+                  onClick={() => {
+                    setMenuView('tags');
+                    queueMicrotask(() => tagsBackRef.current?.focus({ preventScroll: true }));
+                  }}
+                >
+                  <Tags size={16} aria-hidden="true" />
+                  <span>标签筛选</span>
+                  <span className="menu-trail">
+                    {selected.length ? <span className="menu-count">{selected.length}</span> : null}
+                    <ChevronRight size={15} aria-hidden="true" />
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="menu-item"
+                  disabled={busy || conflict || layoutEditMode || library.bookmarks.length === 0}
+                  onClick={() => {
+                    closeMenu(true);
+                    setEditMode(prev => !prev);
+                  }}
+                >
+                  <Pencil size={16} aria-hidden="true" />
+                  <span>{editMode ? '完成编辑' : '编辑书签'}</span>
+                </button>
+                <hr className="menu-sep" />
+                <button
+                  type="button"
+                  className="menu-item"
+                  disabled={busy || conflict}
+                  onClick={() => {
+                    closeMenu(true);
+                    if (layoutEditMode) cancelLayoutEdit();
+                    else enterLayoutEdit();
+                  }}
+                >
+                  <LayoutGrid size={16} aria-hidden="true" />
+                  <span>{layoutEditMode ? '退出界面编辑' : '编辑界面'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    closeMenu(true);
+                    setDialog({ type: 'account' });
+                  }}
+                >
+                  <UserRound size={16} aria-hidden="true" />
+                  <span>账号</span>
+                  <span className="menu-meta">{user.username}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="tag-panel">
+                <div className="panel-title">
+                  <button
+                    ref={tagsBackRef}
+                    type="button"
+                    className="icon-button panel-icon-btn"
+                    onClick={() => {
+                      setMenuView('main');
+                      setTagQuery('');
+                      queueMicrotask(() => tagsEntryRef.current?.focus({ preventScroll: true }));
+                    }}
+                    aria-label="返回菜单"
+                  >
+                    <ArrowLeft size={16} />
+                  </button>
+                  <strong>按标签筛选</strong>
+                  <button
+                    type="button"
+                    className="icon-button panel-icon-btn"
+                    onClick={() => closeMenu(true)}
+                    aria-label="关闭标签面板"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+                {allTags.length > 12 && (
+                  <input
+                    aria-label="查找标签"
+                    placeholder="查找标签"
+                    value={tagQuery}
+                    onChange={e => setTagQuery(e.target.value)}
+                  />
+                )}
+                <div className="tag-list">
+                  {allTags
+                    .filter(t => t.toLocaleLowerCase().includes(tagQuery.toLocaleLowerCase()))
+                    .map(tag => (
+                      <button
+                        type="button"
+                        className="tag-chip"
+                        key={tag}
+                        aria-pressed={selected.includes(tag)}
+                        onClick={() => {
+                          setSelected(prev => (prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]));
+                        }}
+                      >
+                        {tag}
+                      </button>
+                    ))}
+                  {!allTags.length && <p className="subtle">编辑书签时添加标签，就会显示在这里。</p>}
+                </div>
+                <footer className="tag-panel-footer">
+                  <small>多个标签匹配任意一个</small>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => {
+                      setSelected([]);
+                      setTagQuery('');
+                    }}
+                  >
+                    清空
+                  </button>
+                </footer>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {error && (
+        <div className="error-banner" role="alert">
+          <span>{error}</span>
+          <button type="button" onClick={() => void reload()} disabled={busy}>
+            <RefreshCw size={15} />
+            刷新收藏
+          </button>
+          <button type="button" className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}>
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
+      {layoutEditMode && layoutDraft ? (
+        <LayoutEditorBar
+          activePreset={activePreset}
+          paneCount={panes.length}
+          hasSplits={layoutDraft.type === 'split'}
+          busy={busy}
+          notice={layoutNotice}
+          swapSourceName={swapSourceName}
+          onSelectPreset={handleSelectPreset}
+          onEqualizeAll={handleEqualizeAll}
+          onOpenDefaults={() => setDialog({ type: 'settings' })}
+          onCancelSwap={() => setSwapSourceId('')}
+          onCancel={cancelLayoutEdit}
+          onSave={() => void handleSaveLayout()}
+        />
+      ) : (
+        <div className={`collection-meta ${showMeta ? 'is-visible' : ''}`}>
+          {filtered ? (
+            <>
+              <span>找到 {results.length} 个收藏</span>
+              {selected.map(tag => (
+                <button
+                  key={tag}
+                  type="button"
+                  className="active-tag-chip"
+                  aria-label={`移除标签 ${tag}`}
+                  onClick={() => setSelected(prev => prev.filter(t => t !== tag))}
+                >
+                  <span>{tag}</span>
+                  <X size={12} aria-hidden="true" />
+                </button>
+              ))}
+              <button type="button" className="text-button" onClick={clearFilters}>
+                {selected.length ? '清空筛选' : '清空搜索'}
+              </button>
+            </>
+          ) : null}
+          {editMode ? (
+            <span className="edit-mode-bar" role="status">
+              <span>{mobile ? '编辑模式 · 点空白退出' : '编辑模式 · 点击图标修改，点击空白退出'}</span>
+              <button type="button" className="text-button" onClick={() => setEditMode(false)}>
+                完成
+              </button>
+            </span>
+          ) : null}
+          {busy ? (
+            <span className="save-status" role="status">
+              保存中…
+            </span>
+          ) : null}
+        </div>
+      )}
+
+      {mobile && !layoutEditMode && !filtered && panes.length > 1 ? (
+        <nav className="mobile-region-tabs" role="tablist" aria-label="界面区域">
+          {panes.map((pane, idx) => (
+            <button
+              key={pane.id}
+              type="button"
+              role="tab"
+              className="mobile-region-tab"
+              aria-selected={activeMobilePane?.id === pane.id}
+              onClick={() => setMobileRegionId(pane.id)}
+            >
+              <span>{paneDisplayName(pane, idx)}</span>
+            </button>
+          ))}
+        </nav>
+      ) : null}
+
+      <DndContext
+        sensors={sensors}
+        collisionDetection={collisionDetection}
+        onDragStart={event => {
+          const id = String(event.active.id);
+          dragging.current = true;
+          setDragID(id);
+          draftRef.current = current.current.bookmarks;
+          setDraft(current.current.bookmarks);
+          const item = current.current.bookmarks.find(b => b.id === id);
+          const src = item ? resolveRegionId(item, panesRef.current) : panesRef.current[0]?.id || '';
+          dragSourceRegion.current = src;
+          setOverRegionId(src);
+          keyboardDrag.current = event.activatorEvent instanceof KeyboardEvent;
+        }}
+        onDragOver={handleDragOver}
+        onDragEnd={event => void handleDragEnd(event)}
+        onDragCancel={() => {
+          setDragID(undefined);
+          setOverRegionId('');
+          setDraft(undefined);
+          draftRef.current = undefined;
+          setTimeout(() => {
+            dragging.current = false;
+          }, 150);
+        }}
+        accessibility={{
+          screenReaderInstructions: {
+            draggable: '按空格拾取书签，方向键调整位置或跨区移动，再按空格放下，Escape 取消。右键书签进入编辑模式。',
+          },
+          announcements: {
+            onDragStart: () => '已拾取书签',
+            onDragEnd: () => '书签已放下',
+            onDragCancel: () => '已取消移动',
+            onDragOver: () => undefined,
+            onDragMove: () => undefined,
+          },
+        }}
+      >
+        <main
+          ref={stageRef}
+          className={`collection ${dragID ? 'is-dragging' : ''} ${layoutEditMode ? 'is-layout-editing' : ''}`}
+          aria-label={layoutEditMode ? '界面布局画布' : filtered ? '搜索结果' : '书签区域'}
+          onTouchStart={e => {
+            if (mobile && panes.length > 1 && !layoutEditMode && !filtered && e.touches.length === 1) {
+              touchStart.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, time: Date.now() };
+            }
+          }}
+          onTouchEnd={e => {
+            const start = touchStart.current;
+            touchStart.current = undefined;
+            if (!start || dragging.current || Date.now() - start.time > 700 || !mobile || panes.length <= 1 || filtered || layoutEditMode) {
+              return;
+            }
+            const dx = e.changedTouches[0].clientX - start.x;
+            const dy = e.changedTouches[0].clientY - start.y;
+            if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+              const nextIdx = Math.max(0, Math.min(activeMobileIdx + (dx < 0 ? 1 : -1), panes.length - 1));
+              setMobileRegionId(panes[nextIdx].id);
+            }
+          }}
+        >
+          {layoutEditMode && mobile ? (
+            <div className="region-scroll mobile-editor-scroll">
+              <MobileLayoutEditor
+                panes={panes}
+                root={activeLayout}
+                counts={paneCounts}
+                defaultDesktopColumns={desktopDefaultCols}
+                busy={busy}
+                onRename={handleRenamePane}
+                onChangeColumns={handleChangePaneColumns}
+                onSplit={handleSplitPane}
+                onSwapPair={handleSwapPair}
+                onRemove={handleRemovePane}
+              />
+            </div>
+          ) : filtered && results.length === 0 ? (
+            <div className="region-pane is-single">
+              <div className="region-scroll">
+                <Empty filtered add={() => setDialog({ type: 'add', regionId: defaultAddRegionId })} clear={clearFilters} />
+              </div>
+            </div>
+          ) : mobile && filtered && panes.length > 1 ? (
+            <div className="region-pane is-single">
+              <div className="region-scroll mobile-filtered-scroll">
+                {panes.map((pane, idx) => {
+                  const hits = filteredByRegion.get(pane.id) || [];
+                  if (!hits.length) return null;
+                  return (
+                    <section key={pane.id} className="mobile-filtered-group">
+                      <h2 className="region-title">
+                        {paneDisplayName(pane, idx)}
+                        <span className="region-match-count">{hits.length}</span>
+                      </h2>
+                      <div className="bookmark-grid is-fixed" style={{ '--columns': mobileDefaultCols } as CSSProperties}>
+                        {hits.map(bookmark => (
+                          <BookmarkTile
+                            key={bookmark.id}
+                            bookmark={bookmark}
+                            disabled
+                            editMode={editMode}
+                            canEdit={!busy && !conflict}
+                            enterEdit={() => setEditMode(true)}
+                            edit={() => setDialog({ type: 'edit', bookmark })}
+                            remove={() => setDialog({ type: 'delete', bookmark })}
+                            highlighted={bookmark.id === highlight}
+                            draggingRef={dragging}
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  );
+                })}
+              </div>
+            </div>
+          ) : mobile && activeMobilePane ? (
+            renderNode(activeMobilePane)
+          ) : (
+            renderNode(activeLayout)
+          )}
+        </main>
+        <DragOverlay dropAnimation={null}>
+          {activeBookmark ? (
+            <div className="drag-preview">
+              <SiteIcon bookmark={activeBookmark} />
+              <span>{activeBookmark.title}</span>
+            </div>
+          ) : null}
+        </DragOverlay>
+      </DndContext>
+
+      {dialog?.type === 'add' || dialog?.type === 'edit' ? (
+        <BookmarkEditor
+          bookmark={dialog.type === 'edit' ? dialog.bookmark : undefined}
+          defaultRegionId={dialog.type === 'add' ? dialog.regionId : undefined}
+          library={library}
+          close={() => setDialog(undefined)}
+          save={saveBookmark}
+          locate={locate}
+        />
+      ) : null}
+      {dialog?.type === 'delete' ? (
+        <DeleteDialog
+          bookmark={dialog.bookmark}
+          close={() => setDialog(undefined)}
+          remove={() =>
+            save({ ...current.current, bookmarks: current.current.bookmarks.filter(b => b.id !== dialog.bookmark.id) }, true)
+          }
+        />
+      ) : null}
+      {dialog?.type === 'settings' ? (
+        <SettingsDialog
+          settings={library.settings}
+          close={() => setDialog(undefined)}
+          save={settings => save({ ...current.current, settings }, true)}
+        />
+      ) : null}
+      {dialog?.type === 'account' ? (
+        <AccountDialog user={user} close={() => setDialog(undefined)} signedOut={signedOut} />
+      ) : null}
     </div>
-    <DndContext sensors={sensors} collisionDetection={args => { const hit = pointerWithin(args); return hit.length ? hit : closestCenter(args); }} onDragStart={event => { dragging.current=true; setDragID(String(event.active.id)); draftRef.current=current.current.bookmarks; setDraft(current.current.bookmarks); dragSourcePage.current=visiblePageRef.current; keyboardDrag.current=event.activatorEvent instanceof KeyboardEvent; }} onDragMove={dragMove} onDragEnd={event => void dragEnd(event)} onDragCancel={() => { stopEdge(); setDragID(undefined); setDraft(undefined); draftRef.current=undefined; setPage(dragSourcePage.current); setTimeout(()=>{dragging.current=false;},150); }} accessibility={{ screenReaderInstructions:{draggable:'按空格拾取书签，方向键调整位置，再按空格放下，Escape 取消。在书签上右键或按菜单键进入编辑模式。'}, announcements:{onDragStart:()=> '已拾取书签',onDragEnd:()=> '书签已放下',onDragCancel:()=> '已取消移动',onDragOver:()=>undefined,onDragMove:()=>undefined} }}>
-      <main ref={surface} className={`collection ${dragID ? 'is-dragging' : ''}`} aria-label={filtered ? '搜索结果' : '书签网格'} onTouchStart={e => { if (e.touches.length===1) touchStart.current={x:e.touches[0].clientX,y:e.touches[0].clientY,time:Date.now()}; }} onTouchEnd={e => { const start=touchStart.current;touchStart.current=undefined;if (!start || dragging.current || Date.now()-start.time>700) return;const dx=e.changedTouches[0].clientX-start.x;const dy=e.changedTouches[0].clientY-start.y;if(Math.abs(dx)>65&&Math.abs(dx)>Math.abs(dy)*1.5)changePage(activePage+(dx<0?1:-1)); }} onWheel={e => { if (dragging.current||dialog||Math.abs(e.deltaX)<40||Math.abs(e.deltaX)<=Math.abs(e.deltaY))return;const now=Date.now();if(now-(surface.current?.dataset.wheelTime?Number(surface.current.dataset.wheelTime):0)>450){surface.current!.dataset.wheelTime=String(now);changePage(activePage+(e.deltaX>0?1:-1));} }}>
-        <Edge direction="previous" active={!!dragID&&activePage>0}/><Edge direction="next" active={!!dragID&&activePage<pages-1}/>
-        {visible.length ? <SortableContext items={visible.map(b=>b.id)} strategy={rectSortingStrategy}><div className="bookmark-grid" style={{'--columns':grid.columns,'--rows':grid.rows} as CSSProperties}>{visible.map(bookmark => <BookmarkTile key={bookmark.id} bookmark={bookmark} disabled={editMode||filtered||busy||conflict} editMode={editMode} canEdit={!busy&&!conflict} enterEdit={()=>setEditMode(true)} edit={()=>setDialog({type:'edit',bookmark})} remove={()=>setDialog({type:'delete',bookmark})} highlighted={bookmark.id===highlight} draggingRef={dragging}/>)}</div></SortableContext> : <Empty filtered={filtered} add={()=>setDialog({type:'add'})} clear={clearFilters}/>}
-      </main><DragOverlay dropAnimation={null}>{activeBookmark ? <div className="drag-preview"><SiteIcon bookmark={activeBookmark}/><span>{activeBookmark.title}</span></div> : null}</DragOverlay>
-    </DndContext>
-    <footer className="bottom-bar">{pages > 1 ? <><nav className="pagination" aria-label="收藏分页"><button type="button" className="icon-button" disabled={activePage===0||!!dragID} aria-label="上一页" onClick={()=>changePage(activePage-1)}><ChevronLeft size={20}/></button><div className="page-dots">{pageNumbers.map((number,i)=><span key={number}>{i>0&&number-pageNumbers[i-1]>1?<span className="ellipsis">…</span>:null}<button type="button" className={`page-dot ${activePage===number?'active':''}`} aria-label={`第 ${number+1} 页`} aria-current={activePage===number?'page':undefined} disabled={!!dragID} onClick={()=>changePage(number)}/></span>)}</div><button type="button" className="icon-button" disabled={activePage===pages-1||!!dragID} aria-label="下一页" onClick={()=>changePage(activePage+1)}><ChevronRight size={20}/></button></nav><span className="page-count" aria-live="polite">{activePage+1} / {pages}</span></> : null}</footer>
-    {dialog?.type==='add'||dialog?.type==='edit'?<BookmarkEditor bookmark={dialog.type==='edit'?dialog.bookmark:undefined} library={library} close={()=>setDialog(undefined)} save={saveBookmark} locate={locate}/>:null}
-    {dialog?.type==='delete'?<DeleteDialog bookmark={dialog.bookmark} close={()=>setDialog(undefined)} remove={()=>save({...current.current,bookmarks:current.current.bookmarks.filter(b=>b.id!==dialog.bookmark.id)}, true)}/>:null}
-    {dialog?.type==='settings'?<SettingsDialog settings={library.settings} close={()=>setDialog(undefined)} save={async settings=>{const res=await save({...current.current,settings}, true);if(res.ok){setPage(0);setResultPage(0);}return res;}}/>:null}
-    {dialog?.type==='account'?<AccountDialog user={user} close={()=>setDialog(undefined)} signedOut={signedOut}/>:null}
-  </div>;
+  );
 }
+
 function App() {
-  const [session,setSession] = useState<SessionBootstrap>(); const [loading,setLoading] = useState(true); const [error,setError]=useState(''); const [loginNotice,setLoginNotice]=useState('');
-  const load = useCallback(async()=>{setError('');try{setSession(await api<SessionBootstrap>('/bootstrap'));}catch(err){if(!(err instanceof APIError&&err.status===401))setError((err as Error).message);}finally{setLoading(false);}},[]);
-  useEffect(()=>{void load();},[load]);
-  const signedOut=useCallback((notice = '')=>{setLoginNotice(notice);setSession(undefined);},[]);
-  const loggedIn=useCallback((next: SessionBootstrap)=>{setLoginNotice('');setSession(next);},[]);
-  if(loading)return <main className="loading"><LoaderCircle className="spin"/>正在打开收藏…</main>;
-  if(error)return <main className="loading" role="alert"><p>{error}</p><button onClick={()=>void load()}>重新连接</button></main>;
-  return session?<Workspace key={session.id} user={session} initialLibrary={session.library} signedOut={signedOut}/>:<Login loggedIn={loggedIn} notice={loginNotice}/>;
+  const [session, setSession] = useState<SessionBootstrap>();
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [loginNotice, setLoginNotice] = useState('');
+  const load = useCallback(async () => {
+    setError('');
+    try {
+      setSession(await api<SessionBootstrap>('/bootstrap'));
+    } catch (err) {
+      if (!(err instanceof APIError && err.status === 401)) setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  const signedOut = useCallback((notice = '') => {
+    setLoginNotice(notice);
+    setSession(undefined);
+  }, []);
+  const loggedIn = useCallback((next: SessionBootstrap) => {
+    setLoginNotice('');
+    setSession(next);
+  }, []);
+  if (loading)
+    return (
+      <main className="loading">
+        <LoaderCircle className="spin" />
+        正在打开收藏…
+      </main>
+    );
+  if (error)
+    return (
+      <main className="loading" role="alert">
+        <p>{error}</p>
+        <button onClick={() => void load()}>重新连接</button>
+      </main>
+    );
+  return session ? (
+    <Workspace key={session.id} user={session} initialLibrary={session.library} signedOut={signedOut} />
+  ) : (
+    <Login loggedIn={loggedIn} notice={loginNotice} />
+  );
 }
-createRoot(document.getElementById('root')!).render(<App/>);
+
+createRoot(document.getElementById('root')!).render(<App />);
