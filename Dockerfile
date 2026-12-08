@@ -2,10 +2,9 @@ FROM node:24-alpine AS web
 WORKDIR /src
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
-COPY index.html newtab.html tsconfig.json vite.config.ts vite.extension.config.ts ./
-COPY extension ./extension
+COPY index.html tsconfig.json vite.config.ts ./
 COPY web ./web
-RUN npm run build && npm run build:ext
+RUN npm run build
 
 FROM golang:1.26-alpine AS api
 WORKDIR /src
@@ -19,7 +18,7 @@ RUN apk add --no-cache ca-certificates && addgroup -g 10001 app && adduser -D -u
 WORKDIR /app
 COPY --from=api /homepage ./homepage
 COPY --from=web /src/dist ./dist
-COPY --from=web /src/dist-ext ./dist-ext
+COPY extension ./extension
 ENV LISTEN_ADDR=0.0.0.0:8080 DB_PATH=/data/homepage.db
 USER app
 VOLUME /data

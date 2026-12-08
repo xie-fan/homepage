@@ -190,7 +190,21 @@ func parseExtensionOrigins(raw string) ([]string, bool, error) {
 }
 
 func (a *App) extensionDir() string {
-	return cmp.Or(a.extDir, "dist-ext")
+	return cmp.Or(a.extDir, "extension")
+}
+
+func (a *App) extensionsEnabled() bool {
+	return a.allowAnyExtension || len(a.extensionOrigins) > 0
+}
+
+func (a *App) frameAncestorsDirective() string {
+	if !a.extensionsEnabled() {
+		return "frame-ancestors 'none'"
+	}
+	if a.allowAnyExtension {
+		return "frame-ancestors chrome-extension:"
+	}
+	return "frame-ancestors " + strings.Join(a.extensionOrigins, " ")
 }
 
 func (a *App) hasExtensionBundle() bool {
@@ -215,7 +229,7 @@ func (a *App) effectiveOrigin(r *http.Request) string {
 
 func (a *App) downloadExtension(w http.ResponseWriter, r *http.Request, _ User) {
 	if !a.hasExtensionBundle() {
-		fail(w, 404, "服务端未包含扩展包，请先执行 npm run build:ext")
+		fail(w, 404, "服务端未包含扩展目录")
 		return
 	}
 	dir := a.extensionDir()
@@ -588,8 +602,13 @@ func (a *App) routes() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		if !a.extensionsEnabled() {
+			w.Header().Set("X-Frame-Options", "DENY")
+		}
+		w.Header().Set(
+			"Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "+a.frameAncestorsDirective()+"; form-action 'self'",
+		)
 		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
 		origin := r.Header.Get("Origin")
 		extOriginAllowed := isAPI && a.isAllowedExtensionOrigin(origin)
@@ -649,6 +668,11 @@ func serveStatic(dir string) http.Handler {
 			}
 			_ = indexFile.Close()
 		}
+		if strings.HasPrefix(clean, "/assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else if clean == "/" || clean == "/index.html" {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 		fileServer.ServeHTTP(w, r)
 	})
 }
@@ -699,8 +723,9 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+		TokenAuth bool   `json:"tokenAuth"`
 	}
 	if !decode(w, r, &in) {
 		return
@@ -740,9 +765,9 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.clearAttempt("login:" + ip)
-	isExtension := a.isAllowedExtensionOrigin(r.Header.Get("Origin"))
+	wantToken := a.isAllowedExtensionOrigin(r.Header.Get("Origin")) || (in.TokenAuth && a.extensionsEnabled())
 	resp := SessionBootstrap{User: u, Library: lib, ExtensionAvailable: a.hasExtensionBundle()}
-	if isExtension {
+	if wantToken {
 		resp.Token = token
 	} else {
 		a.setSessionCookie(w, token, expires)

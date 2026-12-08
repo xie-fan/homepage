@@ -56,21 +56,21 @@ npm run build
 
 将 `APP_ORIGIN` 改为 `http://127.0.0.1:8080`，重启 `go run .`，打开该地址即可。开发时初始数据库默认位于 `data/homepage.db`，不提交到仓库。
 
-## Edge / Chrome 新标签页扩展（保留原生地址栏焦点与补全）
+## Edge / Chrome 新标签页扩展（保留原生地址栏焦点、自动跟随服务端更新）
 
-直接通过第三方跳转插件打开自定义网址会把键盘焦点移出地址栏；使用本项目自带的 Manifest V3 扩展替换新标签页（`chrome_url_overrides.newtab`），可在打开新标签页/新窗口时保留浏览器原生地址栏空白聚焦和历史自动补全，点击书签在当前页直接打开。
+直接通过第三方跳转插件打开自定义网址会把键盘焦点移出地址栏；本项目自带一个极简 Manifest V3 壳扩展（`extension/`，采用 `chrome_url_overrides.newtab` + 全屏 `iframe` + `postMessage` Bearer 鉴权）：
 
-### 方式一：网页内一键下载（推荐，Docker 开箱即用）
+- 打开新标签页 / 新窗口时保留浏览器原生地址栏空白聚焦与历史自动补全；
+- 点击书签直接在当前页打开；
+- **前端随服务端自动更新**：服务端升级部署后，下一次按 `Ctrl+T` 即自动加载最新页面，无需重新下载或更新扩展。
 
-1. 登录你的收藏页，点击右上角 `···` 菜单 → **「浏览器扩展」** → **「下载扩展包 (.zip)」**（服务端会在打包时自动把当前站点的 `APP_ORIGIN` 注入到 `config.json` 中作为内置默认地址）。
+### 安装步骤
+
+1. 登录你的收藏页，点击右上角 `···` 菜单 → **「浏览器扩展」** → **「下载扩展包 (.zip)」**（服务端打包时会自动把当前站点的 `APP_ORIGIN` 注入到 `config.json` 中作为内置默认地址）。
 2. 将压缩包解压到一个固定文件夹，打开 `edge://extensions`（或 `chrome://extensions`）→ 开启「开发人员模式」→「加载解压缩的扩展」选中该目录。
 3. 在浏览器「设置 → 开始、主页和新建标签页」将启动时设为「打开新标签页」。
 
-服务端默认允许 `chrome-extension://*` 来源携带 Bearer Token 调用 `/api/*`；如需收紧为固定扩展 ID 或关闭，可在 `.env` 中设置 `ALLOWED_EXTENSION_ORIGINS=chrome-extension://<32位扩展ID>` 或 `none`。
-
-### 方式二：本地手动构建
-
-在 `.env` 配好 `APP_ORIGIN`（或 `VITE_DEFAULT_SERVER_URL`）后运行 `npm run build:ext`，即可直接加载生成的 `dist-ext/` 目录。
+服务端默认允许 `chrome-extension://*` 嵌入及 Bearer 鉴权；如需收紧为固定扩展 ID 或关闭，可在 `.env` 中设置 `ALLOWED_EXTENSION_ORIGINS=chrome-extension://<32位扩展ID>` 或 `none`。
 
 ## 已实现的使用规则
 

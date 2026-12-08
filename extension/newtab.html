@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="icon" type="image/png" href="./icons/icon-48.png" />
+  <link rel="stylesheet" href="./newtab.css" />
+  <title>新标签页</title>
+  <script src="./newtab.js" defer></script>
+</head>
+<body>
+  <iframe id="app-frame" class="app-frame" title="收藏"></iframe>
+  <main id="fallback" class="fallback" hidden>
+    <div class="card">
+      <h1>暂时无法连接到收藏服务</h1>
+      <p id="fallback-desc" class="desc">请检查网络、服务器状态或修改服务器地址后重试。</p>
+      <form id="server-form" novalidate>
+        <label for="server-input">服务器地址</label>
+        <input id="server-input" type="url" autocomplete="url" required />
+        <small id="default-hint" class="hint"></small>
+        <p id="form-error" class="error" role="alert" hidden></p>
+        <div class="actions">
+          <button id="retry-btn" type="button">重新连接</button>
+          <button id="reset-btn" type="button">恢复默认</button>
+          <button id="save-btn" type="submit" class="primary">保存并连接</button>
+        </div>
+      </form>
+    </div>
+  </main>
+</body>
+</html>

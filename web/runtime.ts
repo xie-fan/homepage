@@ -1,244 +1,136 @@
-import {
-  configureApiClient,
-  normalizeServerOrigin,
-  type Library,
-  type SessionBootstrap,
-  type User,
-} from './logic';
+import { configureApiClient, normalizeServerOrigin, type SessionBootstrap } from './logic';
 
-const KEY_SERVER_URL = 'homepage_ext_server_url';
-const KEY_AUTH_TOKEN = 'homepage_ext_auth_token';
-const KEY_CACHED_SESSION = 'homepage_ext_cached_session';
+const EXTENSION_ORIGIN_PATTERN = /^chrome-extension:\/\/[a-p]{32}$/;
+const HANDSHAKE_TIMEOUT_MS = 2000;
 
-type CachedEntry = {
-  serverUrl: string;
-  session: SessionBootstrap;
-};
-
-type ChromeStorageArea = {
-  get: (keys: string[]) => Promise<Record<string, unknown>>;
-  set: (items: Record<string, unknown>) => Promise<void>;
-  remove: (keys: string[]) => Promise<void>;
-};
-
-function getChromeStorage(): ChromeStorageArea | null {
-  const g = globalThis as { chrome?: { storage?: { local?: ChromeStorageArea } } };
-  return g.chrome?.storage?.local ?? null;
-}
-
-async function storageGet(keys: string[]): Promise<Record<string, unknown>> {
-  const chromeStorage = getChromeStorage();
-  if (chromeStorage) return chromeStorage.get(keys);
-  const out: Record<string, unknown> = {};
-  for (const key of keys) {
-    try {
-      const raw = localStorage.getItem(key);
-      if (raw !== null) out[key] = JSON.parse(raw);
-    } catch {
-      /* ignore corrupt local fallback */
-    }
-  }
-  return out;
-}
-
-async function storageSet(items: Record<string, unknown>): Promise<void> {
-  const chromeStorage = getChromeStorage();
-  if (chromeStorage) {
-    await chromeStorage.set(items);
-    return;
-  }
-  for (const [key, value] of Object.entries(items)) {
-    try {
-      localStorage.setItem(key, JSON.stringify(value));
-    } catch {
-      /* ignore quota errors */
-    }
-  }
-}
-
-async function storageRemove(keys: string[]): Promise<void> {
-  const chromeStorage = getChromeStorage();
-  if (chromeStorage) {
-    await chromeStorage.remove(keys);
-    return;
-  }
-  for (const key of keys) {
-    try {
-      localStorage.removeItem(key);
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
-function resolveDefaultServerUrl(): string {
-  const raw = typeof __DEFAULT_SERVER_URL__ !== 'undefined' ? __DEFAULT_SERVER_URL__ : '';
-  if (!raw) return 'http://127.0.0.1:8080';
+function detectExtensionEmbed(): boolean {
+  if (typeof window === 'undefined') return false;
   try {
-    return normalizeServerOrigin(raw);
+    return window.self !== window.top && new URLSearchParams(window.location.search).get('ext') === '1';
   } catch {
-    return 'http://127.0.0.1:8080';
+    return false;
   }
 }
 
-export const IS_EXTENSION = typeof __EXTENSION__ !== 'undefined' && __EXTENSION__;
-export const OPEN_BOOKMARKS_IN_CURRENT_TAB = IS_EXTENSION;
+export const IS_EXTENSION = detectExtensionEmbed();
+export const BOOKMARK_LINK_TARGET = IS_EXTENSION ? '_top' : '_blank';
 
-let defaultServerUrl = resolveDefaultServerUrl();
-let customServerUrl = '';
+let parentOrigin = '';
 let authToken = '';
-
-async function loadBundledDefaultServerUrl(): Promise<string> {
-  const g = globalThis as { chrome?: { runtime?: { getURL?: (path: string) => string } } };
-  const configUrl = g.chrome?.runtime?.getURL ? g.chrome.runtime.getURL('config.json') : './config.json';
-  try {
-    const res = await fetch(configUrl, { cache: 'no-store' });
-    if (!res.ok) return defaultServerUrl;
-    const data = (await res.json()) as { defaultServerUrl?: unknown };
-    if (typeof data?.defaultServerUrl === 'string' && data.defaultServerUrl.trim()) {
-      return normalizeServerOrigin(data.defaultServerUrl);
-    }
-  } catch {
-    /* keep compile-time fallback when config.json is unavailable */
-  }
-  return defaultServerUrl;
-}
+let activeServerUrl = typeof window !== 'undefined' ? window.location.origin : '';
+let defaultServerUrl = activeServerUrl;
+let customServer = false;
 
 export function getDefaultServerUrl(): string {
   return defaultServerUrl;
 }
 
 export function getServerUrl(): string {
-  return customServerUrl || defaultServerUrl;
+  return activeServerUrl;
 }
 
 export function isCustomServerUrl(url?: string): boolean {
-  const target = url !== undefined ? url : getServerUrl();
-  return target !== defaultServerUrl;
+  if (url !== undefined) return url !== defaultServerUrl;
+  return customServer || activeServerUrl !== defaultServerUrl;
+}
+
+function postToShell(message: Record<string, unknown>): boolean {
+  if (!IS_EXTENSION || !parentOrigin) return false;
+  window.parent.postMessage(message, parentOrigin);
+  return true;
 }
 
 export type RuntimeInitResult = {
+  isExtension: boolean;
   serverUrl: string;
   isCustomServer: boolean;
   hasToken: boolean;
-  cachedSession?: SessionBootstrap;
 };
 
 export async function initRuntime(): Promise<RuntimeInitResult> {
   if (!IS_EXTENSION) {
-    return { serverUrl: '', isCustomServer: false, hasToken: false };
+    return { isExtension: false, serverUrl: '', isCustomServer: false, hasToken: false };
   }
+
   configureApiClient({
-    getBaseUrl: () => getServerUrl(),
+    getBaseUrl: () => '',
     getToken: () => authToken,
   });
 
-  const [bundledDefault, data] = await Promise.all([
-    loadBundledDefaultServerUrl(),
-    storageGet([KEY_SERVER_URL, KEY_AUTH_TOKEN, KEY_CACHED_SESSION]),
-  ]);
-  defaultServerUrl = bundledDefault;
+  await new Promise<void>(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', onMessage);
+      clearTimeout(timer);
+      resolve();
+    };
 
-  if (typeof data[KEY_SERVER_URL] === 'string' && data[KEY_SERVER_URL]) {
-    try {
-      const normalized = normalizeServerOrigin(data[KEY_SERVER_URL]);
-      customServerUrl = normalized === defaultServerUrl ? '' : normalized;
-    } catch {
-      customServerUrl = '';
-    }
-  } else {
-    customServerUrl = '';
-  }
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== window.parent) return;
+      if (!EXTENSION_ORIGIN_PATTERN.test(event.origin)) return;
+      const msg = event.data as {
+        type?: unknown;
+        token?: unknown;
+        serverUrl?: unknown;
+        defaultServerUrl?: unknown;
+        isCustomServer?: unknown;
+      } | null;
+      if (!msg || typeof msg !== 'object' || msg.type !== 'homepage:ext:init') return;
 
-  authToken = typeof data[KEY_AUTH_TOKEN] === 'string' ? data[KEY_AUTH_TOKEN] : '';
+      parentOrigin = event.origin;
+      authToken = typeof msg.token === 'string' ? msg.token : '';
+      if (typeof msg.serverUrl === 'string' && msg.serverUrl) {
+        activeServerUrl = msg.serverUrl;
+      }
+      if (typeof msg.defaultServerUrl === 'string' && msg.defaultServerUrl) {
+        defaultServerUrl = msg.defaultServerUrl;
+      }
+      customServer = Boolean(msg.isCustomServer);
+      finish();
+    };
 
-  const activeServer = getServerUrl();
-  let cachedSession: SessionBootstrap | undefined;
-  const cached = data[KEY_CACHED_SESSION] as CachedEntry | undefined;
-  if (
-    authToken &&
-    cached &&
-    typeof cached === 'object' &&
-    cached.serverUrl === activeServer &&
-    cached.session &&
-    typeof cached.session.username === 'string' &&
-    Array.isArray(cached.session.library?.bookmarks)
-  ) {
-    cachedSession = cached.session;
-  }
+    window.addEventListener('message', onMessage);
+    const timer = window.setTimeout(finish, HANDSHAKE_TIMEOUT_MS);
+    window.parent.postMessage({ type: 'homepage:ext:ready' }, '*');
+  });
 
   return {
-    serverUrl: activeServer,
-    isCustomServer: Boolean(customServerUrl),
+    isExtension: true,
+    serverUrl: activeServerUrl,
+    isCustomServer: customServer,
     hasToken: Boolean(authToken),
-    cachedSession,
   };
 }
 
 export async function saveServerUrl(raw: string): Promise<{ serverUrl: string; changed: boolean }> {
   const normalized = normalizeServerOrigin(raw);
-  const prev = getServerUrl();
-  const changed = normalized !== prev;
-  if (normalized === defaultServerUrl) {
-    customServerUrl = '';
-    await storageRemove([KEY_SERVER_URL]);
-  } else {
-    customServerUrl = normalized;
-    await storageSet({ [KEY_SERVER_URL]: normalized });
-  }
+  const changed = normalized !== activeServerUrl;
   if (changed) {
     authToken = '';
-    await storageRemove([KEY_AUTH_TOKEN, KEY_CACHED_SESSION]);
+    postToShell({ type: 'homepage:ext:setServerUrl', serverUrl: normalized });
   }
   return { serverUrl: normalized, changed };
 }
 
 export async function resetServerUrl(): Promise<{ serverUrl: string; changed: boolean }> {
-  const prev = getServerUrl();
-  const changed = prev !== defaultServerUrl;
-  customServerUrl = '';
-  const toRemove = [KEY_SERVER_URL];
+  const changed = activeServerUrl !== defaultServerUrl || customServer;
   if (changed) {
     authToken = '';
-    toRemove.push(KEY_AUTH_TOKEN, KEY_CACHED_SESSION);
+    postToShell({ type: 'homepage:ext:resetServerUrl' });
   }
-  await storageRemove(toRemove);
   return { serverUrl: defaultServerUrl, changed };
 }
 
 export async function saveAuthSession(session: SessionBootstrap): Promise<void> {
-  if (!IS_EXTENSION) return;
-  const sanitized: SessionBootstrap = {
-    id: session.id,
-    username: session.username,
-    admin: session.admin,
-    library: session.library,
-  };
-  const updates: Record<string, unknown> = {
-    [KEY_CACHED_SESSION]: { serverUrl: getServerUrl(), session: sanitized } satisfies CachedEntry,
-  };
-  if (session.token) {
-    authToken = session.token;
-    updates[KEY_AUTH_TOKEN] = session.token;
-  }
-  await storageSet(updates);
-}
-
-export async function updateCachedLibrary(user: User, library: Library): Promise<void> {
-  if (!IS_EXTENSION || !authToken) return;
-  const sanitized: SessionBootstrap = {
-    id: user.id,
-    username: user.username,
-    admin: user.admin,
-    library,
-  };
-  await storageSet({
-    [KEY_CACHED_SESSION]: { serverUrl: getServerUrl(), session: sanitized } satisfies CachedEntry,
-  });
+  if (!IS_EXTENSION || !session.token) return;
+  authToken = session.token;
+  postToShell({ type: 'homepage:ext:setToken', token: session.token });
 }
 
 export async function clearAuthSession(): Promise<void> {
   if (!IS_EXTENSION) return;
   authToken = '';
-  await storageRemove([KEY_AUTH_TOKEN, KEY_CACHED_SESSION]);
+  postToShell({ type: 'homepage:ext:clearToken' });
 }

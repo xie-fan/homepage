@@ -6,7 +6,6 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc -b && vite build",
-    "build:ext": "tsc -b && vite build --config vite.extension.config.ts",
     "test": "node --test web/logic.test.ts"
   },
   "dependencies": {

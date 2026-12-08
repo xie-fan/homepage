@@ -110,6 +110,7 @@ export function Login({ loggedIn, notice }: { loggedIn: (session: SessionBootstr
       try {
         const res = await saveServerUrl(serverInput);
         setServerInput(res.serverUrl);
+        if (res.changed) return;
       } catch (err) {
         setError((err as Error).message);
         return;
@@ -126,7 +127,8 @@ export function Login({ loggedIn, notice }: { loggedIn: (session: SessionBootstr
     setBusy(true);
     setError('');
     try {
-      const session = await api<SessionBootstrap>('/login', 'POST', { username, password });
+      const payload = IS_EXTENSION ? { username, password, tokenAuth: true } : { username, password };
+      const session = await api<SessionBootstrap>('/login', 'POST', payload);
       await saveAuthSession(session);
       loggedIn(session);
     } catch (err) {
@@ -949,14 +951,14 @@ export function ExtensionDialog({ close }: { close: () => void }) {
   return (
     <Modal title="浏览器扩展" close={close}>
       <p className="subtle">
-        将当前收藏页设为 Edge / Chrome 新标签页，同时保留浏览器原生地址栏聚焦与历史自动补全；点击书签直接在当前页打开。
+        将当前收藏页设为 Edge / Chrome 新标签页，保留浏览器原生地址栏聚焦与历史自动补全；点击书签直接在当前页打开。
       </p>
       <div className="notice">
-        扩展包已自动内置当前服务器地址（<code>{currentOrigin}</code>），安装后也可随时修改或一键恢复默认。
+        扩展采用轻量壳模式，已自动内置当前服务器地址（<code>{currentOrigin}</code>），安装后也可随时修改或恢复默认。之后服务端更新页面和功能时，新标签页会自动同步最新界面，无需重新下载安装。
       </div>
       <ol className="ext-steps">
         <li>
-          下载压缩包并解压到一个<strong>固定文件夹</strong>（日常不要删除；后续升级直接覆盖该文件夹并在扩展页点刷新，登录状态会自动保留）。
+          下载压缩包并解压到一个<strong>固定文件夹</strong>（日常不要删除）。
         </li>
         <li>
           打开 <code>edge://extensions</code>（或 <code>chrome://extensions</code>），开启<strong>开发人员模式</strong>，点击<strong>加载解压缩的扩展</strong>并选中解压目录。

@@ -71,13 +71,11 @@ import { Login, BookmarkEditor, SettingsDialog, AccountDialog, DeleteDialog, Ext
 import { LayoutEditorBar, MobileLayoutEditor, PaneEditToolbar, SplitDivider } from './layout-editor';
 import { createFilterMotionRegistry, useBookmarkGridMotion, type FilterMotionRegistry } from './grid-motion';
 import {
+  BOOKMARK_LINK_TARGET,
   IS_EXTENSION,
-  OPEN_BOOKMARKS_IN_CURRENT_TAB,
   clearAuthSession,
   getServerUrl,
   initRuntime,
-  saveAuthSession,
-  updateCachedLibrary,
 } from './runtime';
 import './styles.css';
 
@@ -230,7 +228,7 @@ function BookmarkTile({
           <a
             className="bookmark-link"
             href={bookmark.url}
-            target={OPEN_BOOKMARKS_IN_CURRENT_TAB ? undefined : '_blank'}
+            target={BOOKMARK_LINK_TARGET}
             rel="noreferrer"
             title={`${bookmark.title}\n${bookmark.url}`}
             {...(disabled ? {} : attributes)}
@@ -664,31 +662,10 @@ function Workspace({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const replace = useCallback(
-    (next: Library) => {
-      current.current = next;
-      setLibrary(next);
-      void updateCachedLibrary(user, next);
-    },
-    [user],
-  );
-
-  const lastSyncedRef = useRef<Library>(initialLibrary);
-  useEffect(() => {
-    if (initialLibrary === lastSyncedRef.current) return;
-    lastSyncedRef.current = initialLibrary;
-    if (
-      initialLibrary.version >= current.current.version &&
-      !busyRef.current &&
-      !dialogOpenRef.current &&
-      !dragging.current &&
-      !conflict &&
-      !layoutEditModeRef.current
-    ) {
-      current.current = initialLibrary;
-      setLibrary(initialLibrary);
-    }
-  }, [initialLibrary, conflict]);
+  const replace = useCallback((next: Library) => {
+    current.current = next;
+    setLibrary(next);
+  }, []);
 
   const reload = useCallback(async () => {
     setError('');
@@ -1878,18 +1855,12 @@ function App() {
         setLoading(false);
         return;
       }
-      if (rt.cachedSession) {
-        setSession(rt.cachedSession);
-        setLoading(false);
-      }
       try {
-        const fresh = await api<SessionBootstrap>('/bootstrap');
-        await saveAuthSession(fresh);
-        setSession(fresh);
+        setSession(await api<SessionBootstrap>('/bootstrap'));
       } catch (err) {
         if (err instanceof APIError && err.status === 401) {
           signedOut('登录状态已失效，请重新登录');
-        } else if (!rt.cachedSession) {
+        } else {
           setError((err as Error).message);
         }
       } finally {

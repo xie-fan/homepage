@@ -437,7 +437,7 @@ func TestExtensionOriginCORSAndBearerAuth(t *testing.T) {
 	}
 	handler := a.routes()
 
-	// Normal web login must NOT leak bearer token in JSON body.
+	// Normal web login must NOT leak bearer token in JSON body, and CSP frame-ancestors pins to allowedExt.
 	webBody, _ := json.Marshal(map[string]string{"username": "owner", "password": "owner-password-123"})
 	webLoginReq := httptest.NewRequest("POST", "https://bookmarks.example.com/api/login", bytes.NewReader(webBody))
 	webLoginReq.Header.Set("Content-Type", "application/json")
@@ -446,6 +446,47 @@ func TestExtensionOriginCORSAndBearerAuth(t *testing.T) {
 	handler.ServeHTTP(webLoginRec, webLoginReq)
 	if webLoginRec.Code != 200 || strings.Contains(webLoginRec.Body.String(), `"token"`) {
 		t.Fatalf("web login unexpectedly returned token: %d %s", webLoginRec.Code, webLoginRec.Body.String())
+	}
+	if csp := webLoginRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors "+allowedExt) {
+		t.Fatalf("expected pinned frame-ancestors in CSP, got %q", csp)
+	}
+
+	// Same-origin iframe login with tokenAuth=true returns bearer token without Set-Cookie when extensions are enabled.
+	iframeBody, _ := json.Marshal(map[string]any{"username": "owner", "password": "owner-password-123", "tokenAuth": true})
+	iframeLoginReq := httptest.NewRequest("POST", "https://bookmarks.example.com/api/login", bytes.NewReader(iframeBody))
+	iframeLoginReq.Header.Set("Content-Type", "application/json")
+	iframeLoginReq.Header.Set("Origin", "https://bookmarks.example.com")
+	iframeLoginRec := httptest.NewRecorder()
+	handler.ServeHTTP(iframeLoginRec, iframeLoginReq)
+	var iframeBoot SessionBootstrap
+	if iframeLoginRec.Code != 200 || json.Unmarshal(iframeLoginRec.Body.Bytes(), &iframeBoot) != nil || iframeBoot.Token == "" {
+		t.Fatalf("iframe tokenAuth login failed: %d %s", iframeLoginRec.Code, iframeLoginRec.Body.String())
+	}
+	if len(iframeLoginRec.Result().Cookies()) != 0 {
+		t.Fatal("iframe tokenAuth login should not emit Set-Cookie")
+	}
+
+	// When extensions are disabled, X-Frame-Options: DENY + frame-ancestors 'none' are enforced and tokenAuth is ignored.
+	disabledApp := &App{db: db, origin: "https://bookmarks.example.com", attempts: map[string]attempt{}, dummyHash: dummy, metadataSlots: make(chan struct{}, 4)}
+	disabledHandler := disabledApp.routes()
+	disabledReq := httptest.NewRequest("POST", "https://bookmarks.example.com/api/login", bytes.NewReader(iframeBody))
+	disabledReq.Header.Set("Content-Type", "application/json")
+	disabledReq.Header.Set("Origin", "https://bookmarks.example.com")
+	disabledRec := httptest.NewRecorder()
+	disabledHandler.ServeHTTP(disabledRec, disabledReq)
+	if disabledRec.Code != 200 || strings.Contains(disabledRec.Body.String(), `"token"`) {
+		t.Fatalf("disabled extension mode must not issue token: %d %s", disabledRec.Code, disabledRec.Body.String())
+	}
+	if disabledRec.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(disabledRec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Fatalf("disabled extension mode must deny framing: %+v", disabledRec.Header())
+	}
+
+	// Default allowAnyExtension mode uses scheme-source frame-ancestors chrome-extension:.
+	anyApp := &App{db: db, origin: "https://bookmarks.example.com", allowAnyExtension: true, attempts: map[string]attempt{}, dummyHash: dummy, metadataSlots: make(chan struct{}, 4)}
+	anyRec := httptest.NewRecorder()
+	anyApp.routes().ServeHTTP(anyRec, httptest.NewRequest("GET", "https://bookmarks.example.com/api/health", nil))
+	if csp := anyRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors chrome-extension:") || anyRec.Header().Get("X-Frame-Options") != "" {
+		t.Fatalf("allowAnyExtension CSP mismatch: %+v", anyRec.Header())
 	}
 
 	// Disallowed extension origin is rejected.
