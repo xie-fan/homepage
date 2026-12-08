@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "收藏 · 新标签页",
+  "version": "0.1.0",
+  "description": "将个人书签起始页设为新标签页，保留浏览器原生地址栏焦点与历史自动补全。",
+  "permissions": ["storage"],
+  "chrome_url_overrides": {
+    "newtab": "newtab.html"
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

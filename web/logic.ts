@@ -26,7 +26,7 @@ export type LayoutNode = PaneNode | SplitNode;
 export type Settings = { desktop: Grid; mobile: Grid; layout?: LayoutNode };
 export type Library = { version: number; bookmarks: Bookmark[]; settings: Settings };
 export type User = { id: number; username: string; admin: boolean };
-export type SessionBootstrap = User & { library: Library };
+export type SessionBootstrap = User & { library: Library; token?: string; extensionAvailable?: boolean };
 export type SaveResult = { ok: boolean; error?: string };
 
 export const DEFAULT_REGION_ID = 'main';
@@ -77,6 +77,26 @@ export function normalizeURL(input: string): string {
   }
   // Keep path, query and fragment exactly as entered; do not merge distinct bookmarks.
   return raw;
+}
+
+const LOCAL_OR_PRIVATE_HOST = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\]|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+)?(?:\/|$)/i;
+
+export function normalizeServerOrigin(input: string): string {
+  let raw = input.trim();
+  if (!raw) throw new Error('请输入服务器地址');
+  if (!/^[a-z][a-z\d+.-]*:\/\//i.test(raw) && !/^[a-z][a-z\d+.-]*:(?!\d+(?:\/|$))/i.test(raw)) {
+    raw = `${LOCAL_OR_PRIVATE_HOST.test(raw) ? 'http' : 'https'}://${raw}`;
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('请输入有效的 HTTP/HTTPS 服务器地址');
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password) {
+    throw new Error('请输入不含账号密码的 HTTP/HTTPS 服务器地址');
+  }
+  return url.origin;
 }
 
 export function searchBookmarks(bookmarks: Bookmark[], query: string, selected: string[]): Bookmark[] {
@@ -694,12 +714,44 @@ export class APIError extends Error {
   }
 }
 
+type ApiClientConfig = {
+  getBaseUrl: () => string;
+  getToken: () => string;
+};
+
+let apiClientConfig: ApiClientConfig = {
+  getBaseUrl: () => '',
+  getToken: () => '',
+};
+
+export function configureApiClient(config: ApiClientConfig): void {
+  apiClientConfig = config;
+}
+
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  const response = await fetch(`/api${path}`, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  const base = apiClientConfig.getBaseUrl();
+  const token = apiClientConfig.getToken();
+  const headers: Record<string, string> = {};
+  if (method !== 'GET' && method !== 'HEAD') {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${base}/api${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new Error(
+      base
+        ? `无法连接到服务器（${base}），请检查地址、网络或服务端 ALLOWED_EXTENSION_ORIGINS 配置`
+        : '网络连接失败，请稍后重试',
+    );
+  }
   const data = await response.json().catch(() => ({ error: '服务器响应无效，请稍后重试' }));
   if (!response.ok) throw new APIError(data.error || '请求失败', response.status);
   return data as T;

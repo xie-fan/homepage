@@ -9,6 +9,7 @@ services:
       APP_ORIGIN: ${APP_ORIGIN:-http://localhost:8080}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      ALLOWED_EXTENSION_ORIGINS: ${ALLOWED_EXTENSION_ORIGINS:-}
     volumes:
       - homepage-data:/data
     restart: unless-stopped

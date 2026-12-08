@@ -202,14 +202,70 @@ try {
   });
   console.log('PASS single-region vertical scroll without document overflow');
 
-  // Type-anywhere search, IME composition, OR tags, Escape layering.
+  // Type-anywhere search, zero vertical shift, smooth FLIP + shrink-out / bloom-in animations,
+  // IME composition, OR tags, Escape layering.
   await page.locator('.collection-meta').click();
+  const stageBeforeSearch = await page.locator('.collection').boundingBox();
+  const firstTileBeforeSearch = await page.locator('.bookmark').first().boundingBox();
   await page.keyboard.type('GitHub');
-  await page.waitForTimeout(220);
+  // Immediately after typing, remaining tiles glide forward and non-matching tiles shrink out in .bookmark-exit-layer.
+  const midSearchMotion = await page.evaluate(() => ({
+    ghosts: document.querySelectorAll('.bookmark-ghost').length,
+    tileAnims: [...document.querySelectorAll('.bookmark')].reduce((n, el) => n + el.getAnimations().length, 0),
+    ghostAnims: [...document.querySelectorAll('.bookmark-ghost')].reduce((n, el) => n + el.getAnimations().length, 0),
+    metaText: document.querySelector('.collection-meta')?.textContent?.trim() || '',
+    srStatus: document.querySelector('p.visually-hidden[role="status"]')?.textContent?.trim() || '',
+  }));
+  assert.ok(midSearchMotion.ghosts > 0, `expected shrink-out ghosts during search, got ${midSearchMotion.ghosts}`);
+  assert.ok(midSearchMotion.ghostAnims > 0, 'expected WAAPI animations on exiting ghosts');
+  assert.ok(midSearchMotion.tileAnims > 0, 'expected WAAPI FLIP animation on moving matching tile');
+  assert.equal(midSearchMotion.metaText, '', 'middle spacer must stay empty during search');
+  assert.match(midSearchMotion.srStatus, /找到 1 个收藏/);
+  const stageDuringSearch = await page.locator('.collection').boundingBox();
+  assert.ok(
+    Math.abs(stageDuringSearch.y - stageBeforeSearch.y) <= 0.5,
+    `search shifted stage y: ${stageBeforeSearch.y} -> ${stageDuringSearch.y}`,
+  );
+  await page.waitForTimeout(420);
   assert.equal(await page.locator('.bookmark').count(), 1);
-  assert.match(await page.locator('.collection-meta').innerText(), /找到 1 个收藏/);
+  assert.equal(await page.locator('.bookmark-ghost').count(), 0, 'exiting ghosts must clean up after animation');
+  const settledMatchBox = await page.locator('.bookmark').first().boundingBox();
+  assert.ok(
+    Math.abs(settledMatchBox.y - firstTileBeforeSearch.y) <= 0.5,
+    `matched icon shifted vertically: ${firstTileBeforeSearch.y} -> ${settledMatchBox.y}`,
+  );
+
   await page.keyboard.press('Escape');
-  await page.waitForTimeout(220);
+  const midClearMotion = await page.evaluate(() => ({
+    tileAnims: [...document.querySelectorAll('.bookmark')].reduce((n, el) => n + el.getAnimations().length, 0),
+  }));
+  assert.ok(midClearMotion.tileAnims > 1, `expected smooth restore animations on cancel search, got ${midClearMotion.tileAnims}`);
+  await page.waitForTimeout(420);
+  assert.equal(await page.locator('.bookmark').count(), 60);
+  const stageAfterSearch = await page.locator('.collection').boundingBox();
+  assert.ok(
+    Math.abs(stageAfterSearch.y - stageBeforeSearch.y) <= 0.5,
+    `clear search shifted stage y: ${stageBeforeSearch.y} -> ${stageAfterSearch.y}`,
+  );
+
+  // Mid-animation interruption: typing and immediately pressing Escape must cleanly rescue ghosts with zero leftovers.
+  await page.keyboard.type('g');
+  await page.waitForTimeout(90);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(420);
+  assert.equal(await page.locator('.bookmark').count(), 60);
+  assert.equal(await page.locator('.bookmark-ghost').count(), 0);
+
+  // Zero-match search overlays Empty without shifting stage and cleanly restores icons on clear.
+  await page.locator('.searchbox').click();
+  await page.getByLabel('搜索收藏').fill('zzz-no-match-xyz');
+  await page.locator('.empty-overlay').waitFor();
+  assert.equal(await page.locator('.bookmark').count(), 0);
+  await page.waitForTimeout(360);
+  assert.equal(await page.locator('.bookmark-ghost').count(), 0);
+  await page.keyboard.press('Escape');
+  await page.locator('.empty-overlay').waitFor({ state: 'hidden' });
+  await page.waitForTimeout(420);
   assert.equal(await page.locator('.bookmark').count(), 60);
 
   await page.locator('.searchbox').click();
@@ -220,20 +276,39 @@ try {
   await page.getByLabel('搜索收藏').dispatchEvent('compositionend', { data: '知乎' });
   assert.equal(await page.locator('.bookmark').count(), 1);
   await page.keyboard.press('Escape');
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(420);
 
   await menuTrigger.click();
   await page.getByRole('button', { name: '标签筛选' }).click();
   await page.getByRole('button', { name: '开发', exact: true }).click();
   await page.getByRole('button', { name: '设计', exact: true }).click();
+  const stageDuringTags = await page.locator('.collection').boundingBox();
+  assert.ok(
+    Math.abs(stageDuringTags.y - stageBeforeSearch.y) <= 0.5,
+    `tag filter shifted stage y: ${stageBeforeSearch.y} -> ${stageDuringTags.y}`,
+  );
   assert.equal(await page.locator('.menu-badge-dot').isVisible(), true);
   assert.equal(await page.locator('.active-tag-chip').count(), 2);
   await page.keyboard.press('Escape');
-  await page.waitForTimeout(160);
+  await page.locator('#topbar-menu').waitFor({ state: 'hidden' });
   assert.equal(await page.locator('#topbar-menu').isVisible(), false);
   assert.equal(await page.locator('.active-tag-chip').count(), 2);
   await page.getByRole('button', { name: '清空筛选' }).click();
-  console.log('PASS search, IME composition, OR tag filter and Escape layering');
+  await page.waitForTimeout(420);
+
+  // Reduced motion disables JS/WAAPI grid animations cleanly.
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.locator('.searchbox').click();
+  await page.getByLabel('搜索收藏').fill('GitHub');
+  const reducedMotionCheck = await page.evaluate(() => ({
+    ghosts: document.querySelectorAll('.bookmark-ghost').length,
+    tileAnims: [...document.querySelectorAll('.bookmark')].reduce((n, el) => n + el.getAnimations().length, 0),
+  }));
+  assert.equal(reducedMotionCheck.ghosts, 0, 'reduced-motion must not spawn exit ghosts');
+  assert.equal(reducedMotionCheck.tileAnims, 0, 'reduced-motion must not run WAAPI tile animations');
+  await page.keyboard.press('Escape');
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  console.log('PASS smooth search/clear motion, zero vertical shift, IME, OR tag filter, and reduced-motion');
 
   // Right-click edit mode without vertical layout shift.
   const preEditStage = await page.locator('.collection').boundingBox();
@@ -430,6 +505,27 @@ try {
   }
   await page.mouse.move(10, 10);
   await page.screenshot({ path: '.impeccable/review/four-col-view.png' });
+
+  // Searching inside untitled multi-region layout must NOT inject "区域 2" headers or shift icons vertically!
+  const untitledRowBefore = await page.locator('[data-region-id="mid-left"] .bookmark').first().boundingBox();
+  await page.locator('.searchbox').click();
+  await page.getByLabel('搜索收藏').fill('g');
+  await page.waitForTimeout(420);
+  assert.equal(await page.locator('.region-header').count(), 0, 'untitled panes must not inject headers during search');
+  assert.equal((await page.locator('.collection-meta').innerText()).trim(), '');
+  const untitledRowDuring = await page.locator('[data-region-id="mid-left"] .bookmark').first().boundingBox();
+  assert.ok(
+    Math.abs(untitledRowDuring.y - untitledRowBefore.y) <= 0.5,
+    `untitled multi-region icon shifted vertically during search: ${untitledRowBefore.y} -> ${untitledRowDuring.y}`,
+  );
+  await page.screenshot({ path: '.impeccable/review/four-col-search.png' });
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(420);
+  const untitledRowAfter = await page.locator('[data-region-id="mid-left"] .bookmark').first().boundingBox();
+  assert.ok(
+    Math.abs(untitledRowAfter.y - untitledRowBefore.y) <= 0.5,
+    `untitled multi-region icon shifted vertically after cancel search: ${untitledRowBefore.y} -> ${untitledRowAfter.y}`,
+  );
 
   // Enter layout edit mode and verify 1:1 geometry parity (<= 1px drift) + unclipped narrow toolbar buttons.
   await menuTrigger.click();

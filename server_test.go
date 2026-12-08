@@ -1,12 +1,15 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -392,5 +395,206 @@ func TestLayoutValidationAndLegacyCompatibility(t *testing.T) {
 	}
 	if strings.Contains(string(raw), `"columns":0`) || strings.Contains(string(raw), `"rows":0`) {
 		t.Fatalf("zero columns/rows should be omitted: %s", raw)
+	}
+}
+
+func TestExtensionOriginCORSAndBearerAuth(t *testing.T) {
+	const allowedExt = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const otherExt = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	if origins, anyExt, err := parseExtensionOrigins(""); err != nil || len(origins) != 0 || !anyExt {
+		t.Fatalf("default extension origins should allow chrome-extension://*, got: %v %v %v", origins, anyExt, err)
+	}
+	if origins, anyExt, err := parseExtensionOrigins("none"); err != nil || len(origins) != 0 || anyExt {
+		t.Fatalf("none extension origins should disable extensions, got: %v %v %v", origins, anyExt, err)
+	}
+	if origins, anyExt, err := parseExtensionOrigins(allowedExt + "/"); err != nil || len(origins) != 1 || origins[0] != allowedExt || anyExt {
+		t.Fatalf("exact extension origin failed: %v %v %v", origins, anyExt, err)
+	}
+	if origins, anyExt, err := parseExtensionOrigins("chrome-extension://*"); err != nil || len(origins) != 0 || !anyExt {
+		t.Fatalf("wildcard extension origin failed: %v %v %v", origins, anyExt, err)
+	}
+	if _, _, err := parseExtensionOrigins("https://evil.example"); err == nil {
+		t.Fatal("web origin should not be accepted as ALLOWED_EXTENSION_ORIGINS")
+	}
+
+	db, err := openDB(filepath.Join(t.TempDir(), "ext.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dummy, _ := bcrypt.GenerateFromPassword([]byte("dummy-password"), bcrypt.MinCost)
+	a := &App{
+		db:               db,
+		origin:           "https://bookmarks.example.com",
+		extensionOrigins: []string{allowedExt},
+		attempts:         map[string]attempt{},
+		dummyHash:        dummy,
+		metadataSlots:    make(chan struct{}, 4),
+	}
+	if err = a.createUser("owner", "owner-password-123", true); err != nil {
+		t.Fatal(err)
+	}
+	handler := a.routes()
+
+	// Normal web login must NOT leak bearer token in JSON body.
+	webBody, _ := json.Marshal(map[string]string{"username": "owner", "password": "owner-password-123"})
+	webLoginReq := httptest.NewRequest("POST", "https://bookmarks.example.com/api/login", bytes.NewReader(webBody))
+	webLoginReq.Header.Set("Content-Type", "application/json")
+	webLoginReq.Header.Set("Origin", "https://bookmarks.example.com")
+	webLoginRec := httptest.NewRecorder()
+	handler.ServeHTTP(webLoginRec, webLoginReq)
+	if webLoginRec.Code != 200 || strings.Contains(webLoginRec.Body.String(), `"token"`) {
+		t.Fatalf("web login unexpectedly returned token: %d %s", webLoginRec.Code, webLoginRec.Body.String())
+	}
+
+	// Disallowed extension origin is rejected.
+	badExtReq := httptest.NewRequest("POST", "https://bookmarks.example.com/api/login", bytes.NewReader(webBody))
+	badExtReq.Header.Set("Content-Type", "application/json")
+	badExtReq.Header.Set("Origin", otherExt)
+	badExtRec := httptest.NewRecorder()
+	handler.ServeHTTP(badExtRec, badExtReq)
+	if badExtRec.Code != 403 {
+		t.Fatalf("disallowed extension origin accepted: %d", badExtRec.Code)
+	}
+
+	// Allowed extension preflight returns 204 with CORS headers.
+	optReq := httptest.NewRequest("OPTIONS", "https://bookmarks.example.com/api/bootstrap", nil)
+	optReq.Header.Set("Origin", allowedExt)
+	optRec := httptest.NewRecorder()
+	handler.ServeHTTP(optRec, optReq)
+	if optRec.Code != 204 || optRec.Header().Get("Access-Control-Allow-Origin") != allowedExt {
+		t.Fatalf("extension preflight failed: %d %+v", optRec.Code, optRec.Header())
+	}
+
+	// Allowed extension login returns bearer token (no cookie needed) and works across bootstrap, PUT, and logout.
+	extLoginReq := httptest.NewRequest("POST", "https://bookmarks.example.com/api/login", bytes.NewReader(webBody))
+	extLoginReq.Header.Set("Content-Type", "application/json")
+	extLoginReq.Header.Set("Origin", allowedExt)
+	extLoginRec := httptest.NewRecorder()
+	handler.ServeHTTP(extLoginRec, extLoginReq)
+	var boot SessionBootstrap
+	if extLoginRec.Code != 200 || json.Unmarshal(extLoginRec.Body.Bytes(), &boot) != nil || boot.Token == "" {
+		t.Fatalf("extension login failed: %d %s", extLoginRec.Code, extLoginRec.Body.String())
+	}
+	if len(extLoginRec.Result().Cookies()) != 0 {
+		t.Fatal("extension login should not rely on Set-Cookie")
+	}
+
+	bootReq := httptest.NewRequest("GET", "https://bookmarks.example.com/api/bootstrap", nil)
+	bootReq.Header.Set("Origin", allowedExt)
+	bootReq.Header.Set("Authorization", "Bearer "+boot.Token)
+	bootRec := httptest.NewRecorder()
+	handler.ServeHTTP(bootRec, bootReq)
+	if bootRec.Code != 200 || bootRec.Header().Get("Access-Control-Allow-Origin") != allowedExt {
+		t.Fatalf("extension bootstrap failed: %d %s", bootRec.Code, bootRec.Body.String())
+	}
+
+	lib := boot.Library
+	lib.Bookmarks = append(lib.Bookmarks, Bookmark{ID: "ext-bookmark-1", URL: "https://example.org", Title: "Ext", Tags: []string{}})
+	putData, _ := json.Marshal(lib)
+	putReq := httptest.NewRequest("PUT", "https://bookmarks.example.com/api/library", bytes.NewReader(putData))
+	putReq.Header.Set("Origin", allowedExt)
+	putReq.Header.Set("Content-Type", "application/json")
+	putReq.Header.Set("Authorization", "Bearer "+boot.Token)
+	putRec := httptest.NewRecorder()
+	handler.ServeHTTP(putRec, putReq)
+	if putRec.Code != 200 {
+		t.Fatalf("extension PUT library failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	logoutReq := httptest.NewRequest("POST", "https://bookmarks.example.com/api/logout", bytes.NewReader([]byte(`{}`)))
+	logoutReq.Header.Set("Origin", allowedExt)
+	logoutReq.Header.Set("Content-Type", "application/json")
+	logoutReq.Header.Set("Authorization", "Bearer "+boot.Token)
+	logoutRec := httptest.NewRecorder()
+	handler.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != 200 {
+		t.Fatalf("extension logout failed: %d %s", logoutRec.Code, logoutRec.Body.String())
+	}
+
+	afterReq := httptest.NewRequest("GET", "https://bookmarks.example.com/api/me", nil)
+	afterReq.Header.Set("Origin", allowedExt)
+	afterReq.Header.Set("Authorization", "Bearer "+boot.Token)
+	afterRec := httptest.NewRecorder()
+	handler.ServeHTTP(afterRec, afterReq)
+	if afterRec.Code != 401 {
+		t.Fatalf("revoked bearer token accepted: %d", afterRec.Code)
+	}
+
+	// Dynamic extension ZIP packaging: requires auth, returns 404 when missing, injects config.json when present.
+	missingExtDir := filepath.Join(t.TempDir(), "missing-ext")
+	a.extDir = missingExtDir
+	webCookie := webLoginRec.Result().Cookies()[0]
+	unauthZipReq := httptest.NewRequest("GET", "https://bookmarks.example.com/api/extension.zip", nil)
+	unauthZipRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthZipRec, unauthZipReq)
+	if unauthZipRec.Code != 401 {
+		t.Fatalf("unauthenticated extension zip accepted: %d", unauthZipRec.Code)
+	}
+	missingZipReq := httptest.NewRequest("GET", "https://bookmarks.example.com/api/extension.zip", nil)
+	missingZipReq.AddCookie(webCookie)
+	missingZipRec := httptest.NewRecorder()
+	handler.ServeHTTP(missingZipRec, missingZipReq)
+	if missingZipRec.Code != 404 {
+		t.Fatalf("missing dist-ext should return 404, got %d", missingZipRec.Code)
+	}
+
+	extDir := filepath.Join(t.TempDir(), "dist-ext")
+	if err := os.MkdirAll(filepath.Join(extDir, "assets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "manifest.json"), []byte(`{"manifest_version":3}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "config.json"), []byte(`{"defaultServerUrl":"http://stale.local"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "assets", "app.js"), []byte(`console.log("ok")`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.extDir = extDir
+
+	webBootReq := httptest.NewRequest("GET", "https://bookmarks.example.com/api/bootstrap", nil)
+	webBootReq.AddCookie(webCookie)
+	webBootRec := httptest.NewRecorder()
+	handler.ServeHTTP(webBootRec, webBootReq)
+	var webBoot SessionBootstrap
+	if webBootRec.Code != 200 || json.Unmarshal(webBootRec.Body.Bytes(), &webBoot) != nil || !webBoot.ExtensionAvailable {
+		t.Fatalf("expected extensionAvailable=true in bootstrap: %d %s", webBootRec.Code, webBootRec.Body.String())
+	}
+
+	zipReq := httptest.NewRequest("GET", "https://bookmarks.example.com/api/extension.zip", nil)
+	zipReq.AddCookie(webCookie)
+	zipRec := httptest.NewRecorder()
+	handler.ServeHTTP(zipRec, zipReq)
+	if zipRec.Code != 200 || zipRec.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("extension zip download failed: %d %+v", zipRec.Code, zipRec.Header())
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipRec.Body.Bytes()), int64(zipRec.Body.Len()))
+	if err != nil {
+		t.Fatalf("invalid zip payload: %v", err)
+	}
+	files := map[string]string{}
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[f.Name] = string(b)
+	}
+	if files["manifest.json"] != `{"manifest_version":3}` || files["assets/app.js"] != `console.log("ok")` {
+		t.Fatalf("unexpected zip entries: %+v", files)
+	}
+	var cfg struct {
+		DefaultServerURL string `json:"defaultServerUrl"`
+	}
+	if err := json.Unmarshal([]byte(files["config.json"]), &cfg); err != nil || cfg.DefaultServerURL != "https://bookmarks.example.com" {
+		t.Fatalf("dynamic config.json mismatch: %q (%v)", files["config.json"], err)
 	}
 }

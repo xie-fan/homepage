@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type FormEvent } from 'react';
-import { X, LoaderCircle, Trash2, ExternalLink } from 'lucide-react';
+import { X, LoaderCircle, Trash2, ExternalLink, Download } from 'lucide-react';
 import {
   api,
   collectPanes,
@@ -16,6 +16,15 @@ import {
   type Settings,
   type User,
 } from './logic';
+import {
+  IS_EXTENSION,
+  getDefaultServerUrl,
+  getServerUrl,
+  isCustomServerUrl,
+  resetServerUrl,
+  saveAuthSession,
+  saveServerUrl,
+} from './runtime';
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9_.-]{3,32}$/;
 const supportsClosedBy = typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
@@ -84,13 +93,28 @@ export function Modal({ title, children, close }: { title: string; children: Rea
 }
 
 export function Login({ loggedIn, notice }: { loggedIn: (session: SessionBootstrap) => void; notice?: string }) {
+  const serverInputId = useId();
+  const defaultServerUrl = IS_EXTENSION ? getDefaultServerUrl() : '';
+  const [serverInput, setServerInput] = useState(() => (IS_EXTENSION ? getServerUrl() : ''));
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const canResetServer =
+    IS_EXTENSION && (serverInput.trim().replace(/\/+$/, '') !== defaultServerUrl || isCustomServerUrl());
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const username = String(form.get('username') || '').trim();
     const password = String(form.get('password') || '');
+    if (IS_EXTENSION) {
+      try {
+        const res = await saveServerUrl(serverInput);
+        setServerInput(res.serverUrl);
+      } catch (err) {
+        setError((err as Error).message);
+        return;
+      }
+    }
     if (!username) {
       setError('请输入用户名');
       return;
@@ -102,7 +126,9 @@ export function Login({ loggedIn, notice }: { loggedIn: (session: SessionBootstr
     setBusy(true);
     setError('');
     try {
-      loggedIn(await api<SessionBootstrap>('/login', 'POST', { username, password }));
+      const session = await api<SessionBootstrap>('/login', 'POST', { username, password });
+      await saveAuthSession(session);
+      loggedIn(session);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -119,9 +145,46 @@ export function Login({ loggedIn, notice }: { loggedIn: (session: SessionBootstr
       <h1>好网站，留在这里。</h1>
       <p>登录你的收藏，继续探索。</p>
       <form noValidate onSubmit={submit}>
+        {IS_EXTENSION ? (
+          <>
+            <div className="field-group">
+              <div className="field-label-row">
+                <label htmlFor={serverInputId}>服务器地址</label>
+                {canResetServer ? (
+                  <button
+                    type="button"
+                    className="text-button"
+                    disabled={busy}
+                    onClick={async () => {
+                      const res = await resetServerUrl();
+                      setServerInput(res.serverUrl);
+                      setError('');
+                    }}
+                  >
+                    恢复默认
+                  </button>
+                ) : null}
+              </div>
+              <input
+                id={serverInputId}
+                name="serverUrl"
+                type="url"
+                value={serverInput}
+                placeholder={defaultServerUrl}
+                autoComplete="url"
+                required
+                onChange={e => {
+                  setServerInput(e.target.value);
+                  setError('');
+                }}
+              />
+            </div>
+            <small>默认：{defaultServerUrl}</small>
+          </>
+        ) : null}
         <label>
           用户名
-          <input name="username" autoComplete="username" required maxLength={32} autoFocus />
+          <input name="username" autoComplete="username" required maxLength={32} autoFocus={!IS_EXTENSION} />
         </label>
         <label>
           密码
@@ -594,16 +657,37 @@ export function AccountDialog({
   close: () => void;
   signedOut: (notice?: string) => void;
 }) {
-  const [mode, setMode] = useState<'password' | 'create'>('password');
+  const [mode, setMode] = useState<'password' | 'create' | 'server'>('password');
+  const defaultServerUrl = IS_EXTENSION ? getDefaultServerUrl() : '';
+  const [serverInput, setServerInput] = useState(() => (IS_EXTENSION ? getServerUrl() : ''));
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = e.currentTarget;
     const data = new FormData(form);
     setError('');
     setMessage('');
+    if (mode === 'server') {
+      setBusy(true);
+      try {
+        const res = await saveServerUrl(serverInput);
+        setServerInput(res.serverUrl);
+        if (res.changed) {
+          close();
+          signedOut('服务器地址已更新，请重新登录');
+        } else {
+          setMessage('当前已连接此服务器。');
+        }
+      } catch (err) {
+        setError((err as Error).message);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     if (mode === 'create') {
       const username = String(data.get('username') || '').trim();
       const password = String(data.get('password') || '');
@@ -674,30 +758,75 @@ export function AccountDialog({
             创建账号
           </button>
         )}
+        {IS_EXTENSION && (
+          <button
+            aria-pressed={mode === 'server'}
+            onClick={() => {
+              setMode('server');
+              setServerInput(getServerUrl());
+              setError('');
+              setMessage('');
+            }}
+          >
+            服务器
+          </button>
+        )}
       </div>
       <form key={mode} noValidate onSubmit={submit}>
-        {mode === 'create' ? (
-          <label>
-            新用户名
-            <input
-              name="username"
-              autoComplete="off"
-              pattern="[a-zA-Z0-9_.\-]{3,32}"
-              required
-              placeholder="3–32 位字母、数字、点、横线或下划线"
-            />
-          </label>
+        {mode === 'server' ? (
+          <>
+            <label>
+              服务器地址
+              <input
+                name="serverUrl"
+                type="url"
+                value={serverInput}
+                placeholder={defaultServerUrl}
+                autoComplete="url"
+                required
+                onChange={e => {
+                  setServerInput(e.target.value);
+                  setError('');
+                  setMessage('');
+                }}
+              />
+            </label>
+            <small>
+              内置默认：{defaultServerUrl}
+              {isCustomServerUrl() ? '（当前已自定义）' : '（当前使用默认地址）'}
+            </small>
+          </>
+        ) : mode === 'create' ? (
+          <>
+            <label>
+              新用户名
+              <input
+                name="username"
+                autoComplete="off"
+                pattern="[a-zA-Z0-9_.\-]{3,32}"
+                required
+                placeholder="3–32 位字母、数字、点、横线或下划线"
+              />
+            </label>
+            <label>
+              初始密码
+              <input name="password" type="password" autoComplete="new-password" minLength={10} maxLength={72} required />
+            </label>
+            <small>密码至少 10 字节、最多 72 字节。修改后所有设备需重新登录。</small>
+          </>
         ) : (
-          <label>
-            当前密码
-            <input name="current" type="password" autoComplete="current-password" required />
-          </label>
+          <>
+            <label>
+              当前密码
+              <input name="current" type="password" autoComplete="current-password" required />
+            </label>
+            <label>
+              新密码
+              <input name="password" type="password" autoComplete="new-password" minLength={10} maxLength={72} required />
+            </label>
+            <small>密码至少 10 字节、最多 72 字节。修改后所有设备需重新登录。</small>
+          </>
         )}
-        <label>
-          {mode === 'create' ? '初始密码' : '新密码'}
-          <input name="password" type="password" autoComplete="new-password" minLength={10} maxLength={72} required />
-        </label>
-        <small>密码至少 10 字节、最多 72 字节。修改后所有设备需重新登录。</small>
         {error && (
           <p className="form-error" role="alert">
             {error}
@@ -709,26 +838,59 @@ export function AccountDialog({
           </p>
         )}
         <footer className="dialog-actions">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await api('/logout', 'POST', {});
-                signedOut('已退出登录');
-              } catch (err) {
-                setError((err as Error).message);
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            退出登录
-          </button>
-          <button className="primary" disabled={busy}>
-            {busy ? '提交中…' : mode === 'create' ? '创建账号' : '更新密码'}
-          </button>
+          {mode === 'server' ? (
+            <>
+              <button
+                type="button"
+                disabled={busy || (!isCustomServerUrl() && serverInput.trim().replace(/\/+$/, '') === defaultServerUrl)}
+                onClick={async () => {
+                  setBusy(true);
+                  setError('');
+                  setMessage('');
+                  try {
+                    const res = await resetServerUrl();
+                    setServerInput(res.serverUrl);
+                    if (res.changed) {
+                      close();
+                      signedOut('已恢复默认服务器地址，请重新登录');
+                    } else {
+                      setMessage('已恢复为默认服务器地址。');
+                    }
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                恢复默认
+              </button>
+              <button className="primary" disabled={busy}>
+                {busy ? '保存中…' : '保存并切换'}
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await api('/logout', 'POST', {});
+                    signedOut('已退出登录');
+                  } catch (err) {
+                    setError((err as Error).message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                退出登录
+              </button>
+              <button className="primary" disabled={busy}>
+                {busy ? '提交中…' : mode === 'create' ? '创建账号' : '更新密码'}
+              </button>
+            </>
+          )}
         </footer>
       </form>
     </Modal>
@@ -777,6 +939,45 @@ export function DeleteDialog({
           <Trash2 size={16} />
           {busy ? '删除中…' : '删除书签'}
         </button>
+      </footer>
+    </Modal>
+  );
+}
+
+export function ExtensionDialog({ close }: { close: () => void }) {
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  return (
+    <Modal title="浏览器扩展" close={close}>
+      <p className="subtle">
+        将当前收藏页设为 Edge / Chrome 新标签页，同时保留浏览器原生地址栏聚焦与历史自动补全；点击书签直接在当前页打开。
+      </p>
+      <div className="notice">
+        扩展包已自动内置当前服务器地址（<code>{currentOrigin}</code>），安装后也可随时修改或一键恢复默认。
+      </div>
+      <ol className="ext-steps">
+        <li>
+          下载压缩包并解压到一个<strong>固定文件夹</strong>（日常不要删除；后续升级直接覆盖该文件夹并在扩展页点刷新，登录状态会自动保留）。
+        </li>
+        <li>
+          打开 <code>edge://extensions</code>（或 <code>chrome://extensions</code>），开启<strong>开发人员模式</strong>，点击<strong>加载解压缩的扩展</strong>并选中解压目录。
+        </li>
+        <li>
+          在浏览器<strong>设置 → 开始、主页和新建标签页</strong>中，将启动时设为<strong>打开新标签页</strong>。
+        </li>
+      </ol>
+      <footer className="dialog-actions">
+        <button type="button" onClick={close}>
+          关闭
+        </button>
+        <a
+          className="button-link primary"
+          href="/api/extension.zip"
+          download="homepage-newtab-extension.zip"
+          autoFocus
+        >
+          <Download size={16} aria-hidden="true" />
+          下载扩展包 (.zip)
+        </a>
       </footer>
     </Modal>
   );

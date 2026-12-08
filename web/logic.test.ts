@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   normalizeURL,
+  normalizeServerOrigin,
   searchBookmarks,
   moveBookmark,
   defaultLayout,
@@ -42,6 +43,14 @@ test('search relevance, OR tags, stable order and moves', () => {
   assert.equal(normalizeURL('example.com/a?q=1#part'), 'https://example.com/a?q=1#part');
   assert.throws(() => normalizeURL('javascript:alert(1)'));
   assert.throws(() => normalizeURL('https://user:password@example.com'));
+  assert.equal(normalizeServerOrigin('bookmarks.example.com/foo/bar/'), 'https://bookmarks.example.com');
+  assert.equal(normalizeServerOrigin('127.0.0.1:8080/'), 'http://127.0.0.1:8080');
+  assert.equal(normalizeServerOrigin('192.168.1.10:8080'), 'http://192.168.1.10:8080');
+  assert.equal(normalizeServerOrigin('localhost:18080/api'), 'http://localhost:18080');
+  assert.equal(normalizeServerOrigin('https://home.test:8443/'), 'https://home.test:8443');
+  assert.throws(() => normalizeServerOrigin(''));
+  assert.throws(() => normalizeServerOrigin('ftp://home.test'));
+  assert.throws(() => normalizeServerOrigin('https://u:p@home.test'));
 });
 
 test('split tree operations: split, flatten, remove, resize, equalize, swap and limits', () => {

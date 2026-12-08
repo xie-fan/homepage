@@ -31,6 +31,7 @@ import {
   Ellipsis,
   Pencil,
   ArrowLeft,
+  Puzzle,
 } from 'lucide-react';
 import {
   api,
@@ -66,13 +67,23 @@ import {
   type SplitDirection,
   type User,
 } from './logic';
-import { Login, BookmarkEditor, SettingsDialog, AccountDialog, DeleteDialog } from './dialogs';
+import { Login, BookmarkEditor, SettingsDialog, AccountDialog, DeleteDialog, ExtensionDialog } from './dialogs';
 import { LayoutEditorBar, MobileLayoutEditor, PaneEditToolbar, SplitDivider } from './layout-editor';
+import { createFilterMotionRegistry, useBookmarkGridMotion, type FilterMotionRegistry } from './grid-motion';
+import {
+  IS_EXTENSION,
+  OPEN_BOOKMARKS_IN_CURRENT_TAB,
+  clearAuthSession,
+  getServerUrl,
+  initRuntime,
+  saveAuthSession,
+  updateCachedLibrary,
+} from './runtime';
 import './styles.css';
 
 type Dialog =
   | { type: 'add'; regionId?: string }
-  | { type: 'settings' | 'account' }
+  | { type: 'settings' | 'account' | 'extension' }
   | { type: 'edit' | 'delete'; bookmark: Bookmark };
 
 const PANE_DROP_PREFIX = 'pane:';
@@ -219,7 +230,7 @@ function BookmarkTile({
           <a
             className="bookmark-link"
             href={bookmark.url}
-            target="_blank"
+            target={OPEN_BOOKMARKS_IN_CURRENT_TAB ? undefined : '_blank'}
             rel="noreferrer"
             title={`${bookmark.title}\n${bookmark.url}`}
             {...(disabled ? {} : attributes)}
@@ -308,6 +319,8 @@ function RegionPane({
   draggingRef,
   layoutRoot,
   swapSourceId,
+  filterMotion,
+  filterAnimSeq,
   onAddInRegion,
   onClearFilters,
   onEnterEdit,
@@ -339,6 +352,8 @@ function RegionPane({
   draggingRef: React.RefObject<boolean>;
   layoutRoot: LayoutNode;
   swapSourceId: string;
+  filterMotion: FilterMotionRegistry;
+  filterAnimSeq: number;
   onAddInRegion: (regionId: string) => void;
   onClearFilters: () => void;
   onEnterEdit: () => void;
@@ -355,12 +370,25 @@ function RegionPane({
     id: `${PANE_DROP_PREFIX}${pane.id}`,
     disabled: layoutEditMode || editMode || filtered || busy || conflict,
   });
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const exitLayerRef = useRef<HTMLDivElement>(null);
+  useBookmarkGridMotion({
+    id: `pane:${pane.id}`,
+    registry: filterMotion,
+    animSeq: filterAnimSeq,
+    disabled: layoutEditMode || isDraggingAny,
+    scrollRef,
+    gridRef,
+    exitLayerRef,
+  });
+
   const isSingle = paneCount === 1;
   const trimmedTitle = pane.title?.trim() || '';
   const displayName = paneDisplayName(pane, index);
   const isSwapSource = layoutEditMode && swapSourceId === pane.id;
   const isSwapCandidate = layoutEditMode && Boolean(swapSourceId) && swapSourceId !== pane.id;
-  const showHeader = !mobile && Boolean(trimmedTitle || (!layoutEditMode && !isSingle && filtered && items.length > 0));
+  const showHeader = !mobile && Boolean(trimmedTitle);
   const gridMeta = gridStyleForPane(pane, isSingle, mobile, desktopDefaultCols, mobileDefaultCols);
   const canDrag = !editMode && !filtered && !busy && !conflict && !layoutEditMode;
 
@@ -412,7 +440,6 @@ function RegionPane({
       {showHeader ? (
         <header className={`region-header ${layoutEditMode ? 'is-spacer' : ''}`} aria-hidden={layoutEditMode || undefined}>
           <h2 className="region-title">{trimmedTitle || displayName}</h2>
-          {filtered && !layoutEditMode ? <span className="region-match-count">{items.length}</span> : null}
           {!filtered && !layoutEditMode && !busy && !conflict ? (
             <button
               type="button"
@@ -427,7 +454,7 @@ function RegionPane({
         </header>
       ) : null}
 
-      <div className="region-scroll" data-region-scroll={pane.id}>
+      <div ref={scrollRef} className="region-scroll" data-region-scroll={pane.id}>
         {layoutEditMode ? (
           items.length ? (
             <div className={`${gridMeta.className} is-preview-grid`} style={gridMeta.style}>
@@ -452,9 +479,15 @@ function RegionPane({
               <span>点击交换</span>
             </div>
           ) : null
-        ) : items.length ? (
+        ) : !filtered && totalCount === 0 && isSingle ? (
+          <Empty filtered={false} add={() => onAddInRegion(pane.id)} clear={onClearFilters} />
+        ) : items.length === 0 && isDropTarget && isDraggingAny ? (
+          <div className="region-empty is-dropping">
+            <span>松手放到这里</span>
+          </div>
+        ) : totalCount > 0 || items.length > 0 ? (
           <SortableContext items={items.map(b => b.id)} strategy={rectSortingStrategy}>
-            <div className={gridMeta.className} style={gridMeta.style}>
+            <div ref={gridRef} className={gridMeta.className} style={gridMeta.style}>
               {items.map(bookmark => (
                 <BookmarkTile
                   key={bookmark.id}
@@ -471,25 +504,96 @@ function RegionPane({
               ))}
             </div>
           </SortableContext>
-        ) : isSingle ? (
-          <Empty filtered={filtered} add={() => onAddInRegion(pane.id)} clear={onClearFilters} />
-        ) : isDropTarget && isDraggingAny ? (
-          <div className="region-empty is-dropping">
-            <span>松手放到这里</span>
-          </div>
         ) : null}
       </div>
+      {!layoutEditMode ? <div ref={exitLayerRef} className="bookmark-exit-layer" aria-hidden="true" /> : null}
     </section>
+  );
+}
+
+function MobileFilteredView({
+  panes,
+  filteredByRegion,
+  mobileDefaultCols,
+  editMode,
+  canEdit,
+  highlight,
+  draggingRef,
+  filterMotion,
+  filterAnimSeq,
+  onEnterEdit,
+  onEditBookmark,
+  onDeleteBookmark,
+}: {
+  panes: PaneNode[];
+  filteredByRegion: Map<string, Bookmark[]>;
+  mobileDefaultCols: number;
+  editMode: boolean;
+  canEdit: boolean;
+  highlight: string;
+  draggingRef: React.RefObject<boolean>;
+  filterMotion: FilterMotionRegistry;
+  filterAnimSeq: number;
+  onEnterEdit: () => void;
+  onEditBookmark: (bookmark: Bookmark) => void;
+  onDeleteBookmark: (bookmark: Bookmark) => void;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const exitLayerRef = useRef<HTMLDivElement>(null);
+  useBookmarkGridMotion({
+    id: 'mobile-filtered',
+    registry: filterMotion,
+    animSeq: filterAnimSeq,
+    disabled: false,
+    scrollRef,
+    gridRef: scrollRef,
+    exitLayerRef,
+  });
+
+  return (
+    <div className="region-pane is-single">
+      <div ref={scrollRef} className="region-scroll mobile-filtered-scroll">
+        {panes.map(pane => {
+          const hits = filteredByRegion.get(pane.id) || [];
+          if (!hits.length) return null;
+          const title = pane.title?.trim();
+          return (
+            <section key={pane.id} className="mobile-filtered-group">
+              {title ? <h2 className="region-title">{title}</h2> : null}
+              <div className="bookmark-grid is-fixed" style={{ '--columns': mobileDefaultCols } as CSSProperties}>
+                {hits.map(bookmark => (
+                  <BookmarkTile
+                    key={bookmark.id}
+                    bookmark={bookmark}
+                    disabled
+                    editMode={editMode}
+                    canEdit={canEdit}
+                    enterEdit={onEnterEdit}
+                    edit={() => onEditBookmark(bookmark)}
+                    remove={() => onDeleteBookmark(bookmark)}
+                    highlighted={bookmark.id === highlight}
+                    draggingRef={draggingRef}
+                  />
+                ))}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+      <div ref={exitLayerRef} className="bookmark-exit-layer" aria-hidden="true" />
+    </div>
   );
 }
 
 function Workspace({
   user,
   initialLibrary,
+  extensionAvailable = false,
   signedOut,
 }: {
   user: User;
   initialLibrary: Library;
+  extensionAvailable?: boolean;
   signedOut: (notice?: string) => void;
 }) {
   const [library, setLibrary] = useState<Library>(initialLibrary);
@@ -500,10 +604,16 @@ function Workspace({
   const busyRef = useRef(false);
 
   const [query, setQuery] = useState('');
+  const queryRef = useRef('');
+  queryRef.current = query;
   const [inputQuery, setInputQuery] = useState('');
   const composing = useRef(false);
   const [searchFocused, setSearchFocused] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
+  const selectedRef = useRef<string[]>([]);
+  selectedRef.current = selected;
+  const filterMotion = useMemo(() => createFilterMotionRegistry(), []);
+  const [filterAnimSeq, setFilterAnimSeq] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuOpenRef = useRef(false);
   menuOpenRef.current = menuOpen;
@@ -517,6 +627,8 @@ function Workspace({
 
   // Live visual layout editor state.
   const [layoutEditMode, setLayoutEditMode] = useState(false);
+  const layoutEditModeRef = useRef(false);
+  layoutEditModeRef.current = layoutEditMode;
   const [layoutDraft, setLayoutDraft] = useState<LayoutNode>();
   const [layoutDirty, setLayoutDirty] = useState(false);
   const [layoutNotice, setLayoutNotice] = useState('');
@@ -552,10 +664,31 @@ function Workspace({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const replace = useCallback((next: Library) => {
-    current.current = next;
-    setLibrary(next);
-  }, []);
+  const replace = useCallback(
+    (next: Library) => {
+      current.current = next;
+      setLibrary(next);
+      void updateCachedLibrary(user, next);
+    },
+    [user],
+  );
+
+  const lastSyncedRef = useRef<Library>(initialLibrary);
+  useEffect(() => {
+    if (initialLibrary === lastSyncedRef.current) return;
+    lastSyncedRef.current = initialLibrary;
+    if (
+      initialLibrary.version >= current.current.version &&
+      !busyRef.current &&
+      !dialogOpenRef.current &&
+      !dragging.current &&
+      !conflict &&
+      !layoutEditModeRef.current
+    ) {
+      current.current = initialLibrary;
+      setLibrary(initialLibrary);
+    }
+  }, [initialLibrary, conflict]);
 
   const reload = useCallback(async () => {
     setError('');
@@ -649,6 +782,50 @@ function Workspace({
     };
   }, [editMode]);
 
+  const updateQuery = useCallback(
+    (nextQuery: string, animate = true) => {
+      const changed = queryRef.current.trim() !== nextQuery.trim();
+      if (animate && changed && !layoutEditModeRef.current) {
+        filterMotion.snapshotAll();
+        setFilterAnimSeq(s => s + 1);
+      }
+      queryRef.current = nextQuery;
+      setQuery(nextQuery);
+    },
+    [filterMotion],
+  );
+
+  const updateSelected = useCallback(
+    (updater: string[] | ((prev: string[]) => string[]), animate = true) => {
+      const prev = selectedRef.current;
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      const changed = prev.length !== next.length || prev.some((t, i) => t !== next[i]);
+      if (animate && changed && !layoutEditModeRef.current) {
+        filterMotion.snapshotAll();
+        setFilterAnimSeq(s => s + 1);
+      }
+      selectedRef.current = next;
+      setSelected(next);
+    },
+    [filterMotion],
+  );
+
+  const clearFilters = useCallback(
+    (animate = true) => {
+      const hadFilter = Boolean(queryRef.current.trim() || selectedRef.current.length);
+      if (animate && hadFilter && !layoutEditModeRef.current) {
+        filterMotion.snapshotAll();
+        setFilterAnimSeq(s => s + 1);
+      }
+      queryRef.current = '';
+      selectedRef.current = [];
+      setInputQuery('');
+      setQuery('');
+      setSelected([]);
+    },
+    [filterMotion],
+  );
+
   const cancelLayoutEdit = useCallback(() => {
     setLayoutEditMode(false);
     setLayoutDraft(undefined);
@@ -687,15 +864,13 @@ function Workspace({
         if (editMode) {
           if (target === searchRef.current && inputQuery) {
             setInputQuery('');
-            setQuery('');
+            updateQuery('');
             return;
           }
           setEditMode(false);
           return;
         }
-        setInputQuery('');
-        setQuery('');
-        setSelected([]);
+        clearFilters(true);
         setSearchFocused(false);
         searchRef.current?.blur();
         return;
@@ -710,7 +885,7 @@ function Workspace({
     };
     window.addEventListener('keydown', input);
     return () => window.removeEventListener('keydown', input);
-  }, [dialog, editMode, layoutEditMode, layoutDirty, swapSourceId, inputQuery, closeMenu, cancelLayoutEdit]);
+  }, [dialog, editMode, layoutEditMode, layoutDirty, swapSourceId, inputQuery, closeMenu, cancelLayoutEdit, clearFilters, updateQuery]);
 
   const save = async (next: Library, inline = false): Promise<SaveResult> => {
     if (busyRef.current || conflict) {
@@ -773,16 +948,8 @@ function Workspace({
     return map;
   }, [filtered, grouped, panes, query, selected]);
 
-  const clearFilters = () => {
-    setInputQuery('');
-    setQuery('');
-    setSelected([]);
-  };
-
   const locate = useCallback((id: string) => {
-    setInputQuery('');
-    setQuery('');
-    setSelected([]);
+    clearFilters(false);
     const latestPanes = collectPanes(getLayout(current.current.settings));
     const found = current.current.bookmarks.find(b => b.id === id);
     if (found) {
@@ -798,7 +965,7 @@ function Workspace({
       const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
       target.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' });
     });
-  }, []);
+  }, [clearFilters]);
 
   // Layout editor handlers.
   const syncPreservedPanes = (node: LayoutNode) => {
@@ -810,7 +977,7 @@ function Workspace({
   };
 
   const enterLayoutEdit = () => {
-    clearFilters();
+    clearFilters(false);
     setEditMode(false);
     const initial = cloneLayout(savedLayout);
     const initialPanes = collectPanes(initial);
@@ -1102,7 +1269,7 @@ function Workspace({
   const mobileDefaultCols = library.settings.mobile.columns || 4;
   const activeBookmark = bookmarks.find(b => b.id === dragID);
   const searchExpanded = !layoutEditMode && (searchFocused || Boolean(inputQuery));
-  const showMeta = !layoutEditMode && filtered;
+  const emptySearch = !layoutEditMode && filtered && results.length === 0;
   const activePreset = layoutDraft ? detectPresetId(layoutDraft) : 'custom';
   const swapSourceIdx = swapSourceId ? panes.findIndex(p => p.id === swapSourceId) : -1;
   const swapSourceName = swapSourceIdx >= 0 ? paneDisplayName(panes[swapSourceIdx], swapSourceIdx) : '';
@@ -1133,8 +1300,10 @@ function Workspace({
           draggingRef={dragging}
           layoutRoot={activeLayout}
           swapSourceId={swapSourceId}
+          filterMotion={filterMotion}
+          filterAnimSeq={filterAnimSeq}
           onAddInRegion={regionId => setDialog({ type: 'add', regionId })}
-          onClearFilters={clearFilters}
+          onClearFilters={() => clearFilters(true)}
           onEnterEdit={() => setEditMode(true)}
           onEditBookmark={bookmark => setDialog({ type: 'edit', bookmark })}
           onDeleteBookmark={bookmark => setDialog({ type: 'delete', bookmark })}
@@ -1219,12 +1388,12 @@ function Workspace({
               onCompositionEnd={e => {
                 composing.current = false;
                 setInputQuery(e.currentTarget.value);
-                setQuery(e.currentTarget.value);
+                updateQuery(e.currentTarget.value);
               }}
               onChange={e => {
                 setInputQuery(e.target.value);
                 if (!composing.current) {
-                  setQuery(e.target.value);
+                  updateQuery(e.target.value);
                 }
               }}
               autoComplete="off"
@@ -1238,7 +1407,7 @@ function Workspace({
                 onPointerDown={e => e.preventDefault()}
                 onClick={() => {
                   setInputQuery('');
-                  setQuery('');
+                  updateQuery('');
                   searchRef.current?.focus();
                 }}
               >
@@ -1348,6 +1517,19 @@ function Workspace({
                     <LayoutGrid size={16} aria-hidden="true" />
                     <span>{layoutEditMode ? '退出界面编辑' : '编辑界面'}</span>
                   </button>
+                  {!IS_EXTENSION && extensionAvailable ? (
+                    <button
+                      type="button"
+                      className="menu-item"
+                      onClick={() => {
+                        closeMenu(true);
+                        setDialog({ type: 'extension' });
+                      }}
+                    >
+                      <Puzzle size={16} aria-hidden="true" />
+                      <span>浏览器扩展</span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="menu-item"
@@ -1405,7 +1587,7 @@ function Workspace({
                           key={tag}
                           aria-pressed={selected.includes(tag)}
                           onClick={() => {
-                            setSelected(prev => (prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]));
+                            updateSelected(prev => (prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]));
                           }}
                         >
                           {tag}
@@ -1419,7 +1601,7 @@ function Workspace({
                       type="button"
                       className="text-button"
                       onClick={() => {
-                        setSelected([]);
+                        updateSelected([]);
                         setTagQuery('');
                       }}
                     >
@@ -1432,28 +1614,10 @@ function Workspace({
           </div>
         </header>
 
-        <div className={`collection-meta ${showMeta ? 'is-visible' : ''} ${layoutEditMode && !mobile ? 'is-masked' : ''}`}>
-          {filtered ? (
-            <>
-              <span>找到 {results.length} 个收藏</span>
-              {selected.map(tag => (
-                <button
-                  key={tag}
-                  type="button"
-                  className="active-tag-chip"
-                  aria-label={`移除标签 ${tag}`}
-                  onClick={() => setSelected(prev => prev.filter(t => t !== tag))}
-                >
-                  <span>{tag}</span>
-                  <X size={12} aria-hidden="true" />
-                </button>
-              ))}
-              <button type="button" className="text-button" onClick={clearFilters}>
-                {selected.length ? '清空筛选' : '清空搜索'}
-              </button>
-            </>
-          ) : null}
-        </div>
+        <div className={`collection-meta ${layoutEditMode && !mobile ? 'is-masked' : ''}`} />
+        <p className="visually-hidden" role="status">
+          {!layoutEditMode && filtered ? `找到 ${results.length} 个收藏` : ''}
+        </p>
 
         {layoutEditMode && layoutDraft ? (
           <LayoutEditorBar
@@ -1544,7 +1708,7 @@ function Workspace({
       >
         <main
           ref={stageRef}
-          className={`collection ${dragID ? 'is-dragging' : ''} ${layoutEditMode ? 'is-layout-editing' : ''}`}
+          className={`collection ${dragID ? 'is-dragging' : ''} ${layoutEditMode ? 'is-layout-editing' : ''} ${emptySearch ? 'is-empty-search' : ''}`}
           aria-label={layoutEditMode ? '界面布局画布' : filtered ? '搜索结果' : '书签区域'}
           onTouchStart={e => {
             if (mobile && panes.length > 1 && !layoutEditMode && !filtered && e.touches.length === 1) {
@@ -1581,50 +1745,35 @@ function Workspace({
                 onRemove={handleRemovePane}
               />
             </div>
-          ) : filtered && results.length === 0 ? (
-            <div className="region-pane is-single">
-              <div className="region-scroll">
-                <Empty filtered add={() => setDialog({ type: 'add', regionId: defaultAddRegionId })} clear={clearFilters} />
-              </div>
-            </div>
           ) : mobile && filtered && panes.length > 1 ? (
-            <div className="region-pane is-single">
-              <div className="region-scroll mobile-filtered-scroll">
-                {panes.map((pane, idx) => {
-                  const hits = filteredByRegion.get(pane.id) || [];
-                  if (!hits.length) return null;
-                  return (
-                    <section key={pane.id} className="mobile-filtered-group">
-                      <h2 className="region-title">
-                        {paneDisplayName(pane, idx)}
-                        <span className="region-match-count">{hits.length}</span>
-                      </h2>
-                      <div className="bookmark-grid is-fixed" style={{ '--columns': mobileDefaultCols } as CSSProperties}>
-                        {hits.map(bookmark => (
-                          <BookmarkTile
-                            key={bookmark.id}
-                            bookmark={bookmark}
-                            disabled
-                            editMode={editMode}
-                            canEdit={!busy && !conflict}
-                            enterEdit={() => setEditMode(true)}
-                            edit={() => setDialog({ type: 'edit', bookmark })}
-                            remove={() => setDialog({ type: 'delete', bookmark })}
-                            highlighted={bookmark.id === highlight}
-                            draggingRef={dragging}
-                          />
-                        ))}
-                      </div>
-                    </section>
-                  );
-                })}
-              </div>
-            </div>
+            <MobileFilteredView
+              panes={panes}
+              filteredByRegion={filteredByRegion}
+              mobileDefaultCols={mobileDefaultCols}
+              editMode={editMode}
+              canEdit={!busy && !conflict}
+              highlight={highlight}
+              draggingRef={dragging}
+              filterMotion={filterMotion}
+              filterAnimSeq={filterAnimSeq}
+              onEnterEdit={() => setEditMode(true)}
+              onEditBookmark={bookmark => setDialog({ type: 'edit', bookmark })}
+              onDeleteBookmark={bookmark => setDialog({ type: 'delete', bookmark })}
+            />
           ) : mobile && activeMobilePane ? (
             renderNode(activeMobilePane)
           ) : (
             renderNode(activeLayout)
           )}
+          {emptySearch ? (
+            <div className="empty-overlay">
+              <Empty
+                filtered
+                add={() => setDialog({ type: 'add', regionId: defaultAddRegionId })}
+                clear={() => clearFilters(true)}
+              />
+            </div>
+          ) : null}
         </main>
         <DragOverlay dropAnimation={null}>
           {activeBookmark ? (
@@ -1636,18 +1785,42 @@ function Workspace({
         </DragOverlay>
       </DndContext>
 
-      {!layoutEditMode && editMode ? (
-        <div className="floating-status-pill edit-mode-bar" role="status">
-          <span>{mobile ? '编辑模式 · 点空白退出' : '编辑模式 · 点击图标修改，点击空白退出'}</span>
-          <button type="button" className="text-button" onClick={() => setEditMode(false)}>
-            完成
-          </button>
-        </div>
-      ) : null}
+      {!layoutEditMode && (selected.length > 0 || editMode || busy) ? (
+        <div className="floating-status-stack">
+          {selected.length > 0 ? (
+            <div className="floating-status-pill filter-status-pill" role="region" aria-label="已选标签">
+              {selected.map(tag => (
+                <button
+                  key={tag}
+                  type="button"
+                  className="active-tag-chip"
+                  aria-label={`移除标签 ${tag}`}
+                  onClick={() => updateSelected(prev => prev.filter(t => t !== tag))}
+                >
+                  <span>{tag}</span>
+                  <X size={12} aria-hidden="true" />
+                </button>
+              ))}
+              <button type="button" className="text-button" onClick={() => clearFilters(true)}>
+                清空筛选
+              </button>
+            </div>
+          ) : null}
 
-      {!layoutEditMode && busy ? (
-        <div className="floating-status-pill save-status-pill" role="status">
-          保存中…
+          {editMode ? (
+            <div className="floating-status-pill edit-mode-bar" role="status">
+              <span>{mobile ? '编辑模式 · 点空白退出' : '编辑模式 · 点击图标修改，点击空白退出'}</span>
+              <button type="button" className="text-button" onClick={() => setEditMode(false)}>
+                完成
+              </button>
+            </div>
+          ) : null}
+
+          {busy ? (
+            <div className="floating-status-pill save-status-pill" role="status">
+              保存中…
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -1680,6 +1853,7 @@ function Workspace({
       {dialog?.type === 'account' ? (
         <AccountDialog user={user} close={() => setDialog(undefined)} signedOut={signedOut} />
       ) : null}
+      {dialog?.type === 'extension' ? <ExtensionDialog close={() => setDialog(undefined)} /> : null}
     </div>
   );
 }
@@ -1689,8 +1863,40 @@ function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [loginNotice, setLoginNotice] = useState('');
+  const signedOut = useCallback((notice = '') => {
+    void clearAuthSession();
+    setLoginNotice(notice);
+    setSession(undefined);
+    setError('');
+  }, []);
   const load = useCallback(async () => {
     setError('');
+    if (IS_EXTENSION) {
+      const rt = await initRuntime();
+      if (!rt.hasToken) {
+        setSession(undefined);
+        setLoading(false);
+        return;
+      }
+      if (rt.cachedSession) {
+        setSession(rt.cachedSession);
+        setLoading(false);
+      }
+      try {
+        const fresh = await api<SessionBootstrap>('/bootstrap');
+        await saveAuthSession(fresh);
+        setSession(fresh);
+      } catch (err) {
+        if (err instanceof APIError && err.status === 401) {
+          signedOut('登录状态已失效，请重新登录');
+        } else if (!rt.cachedSession) {
+          setError((err as Error).message);
+        }
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
     try {
       setSession(await api<SessionBootstrap>('/bootstrap'));
     } catch (err) {
@@ -1698,16 +1904,13 @@ function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [signedOut]);
   useEffect(() => {
     void load();
   }, [load]);
-  const signedOut = useCallback((notice = '') => {
-    setLoginNotice(notice);
-    setSession(undefined);
-  }, []);
   const loggedIn = useCallback((next: SessionBootstrap) => {
     setLoginNotice('');
+    setError('');
     setSession(next);
   }, []);
   if (loading)
@@ -1721,11 +1924,24 @@ function App() {
     return (
       <main className="loading" role="alert">
         <p>{error}</p>
-        <button onClick={() => void load()}>重新连接</button>
+        <div className="loading-actions">
+          <button onClick={() => void load()}>重新连接</button>
+          {IS_EXTENSION ? (
+            <button type="button" onClick={() => signedOut('请检查或修改服务器地址后重新登录')}>
+              修改服务器地址
+            </button>
+          ) : null}
+        </div>
       </main>
     );
   return session ? (
-    <Workspace key={session.id} user={session} initialLibrary={session.library} signedOut={signedOut} />
+    <Workspace
+      key={`${IS_EXTENSION ? getServerUrl() : 'web'}:${session.id}`}
+      user={session}
+      initialLibrary={session.library}
+      extensionAvailable={Boolean(session.extensionAvailable)}
+      signedOut={signedOut}
+    />
   ) : (
     <Login loggedIn={loggedIn} notice={loginNotice} />
   );

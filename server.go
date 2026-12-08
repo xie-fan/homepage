@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -11,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"math"
 	"net"
@@ -22,6 +25,8 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,7 +50,10 @@ const (
 	notFoundHTML       = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>页面不存在 · 收藏</title><style>:root{font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#202630;background:#f7f8fa;--card:#fff;--muted:#606b7a;--line:#dce1e8;--accent:#285fde}@media(prefers-color-scheme:dark){:root{color:#e6ebf3;background:#14181f;--card:#1c222c;--muted:#a0adbf;--line:#364151;--accent:#88b1ff}}body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px;box-sizing:border-box}main{max-width:380px;width:100%;padding:32px;border:1px solid var(--line);border-radius:16px;background:var(--card);text-align:center}h1{margin:0 0 10px;font-size:22px}p{margin:0 0 24px;color:var(--muted);font-size:14px;line-height:1.7}a{display:inline-block;padding:10px 18px;border-radius:8px;background:var(--accent);color:#fff;text-decoration:none;font-size:14px}@media(prefers-color-scheme:dark){a{color:#101e35}}</style></head><body><main><h1>页面不存在</h1><p>你访问的地址不存在，可能已被移动或输入有误。</p><a href="/">返回首页</a></main></body></html>`
 )
 
-var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,32}$`)
+var (
+	usernamePattern        = regexp.MustCompile(`^[a-zA-Z0-9_.-]{3,32}$`)
+	extensionOriginPattern = regexp.MustCompile(`^chrome-extension://[a-p]{32}$`)
+)
 
 type Bookmark struct {
 	ID       string   `json:"id"`
@@ -86,7 +94,9 @@ type User struct {
 }
 type SessionBootstrap struct {
 	User
-	Library Library `json:"library"`
+	Library            Library `json:"library"`
+	Token              string  `json:"token,omitempty"`
+	ExtensionAvailable bool    `json:"extensionAvailable,omitzero"`
 }
 type attempt struct {
 	Count int
@@ -94,14 +104,17 @@ type attempt struct {
 }
 
 type App struct {
-	db             *sql.DB
-	secure         bool
-	origin         string
-	trustedProxies []netip.Prefix
-	mu             sync.Mutex
-	attempts       map[string]attempt
-	metadataSlots  chan struct{}
-	dummyHash      []byte
+	db                *sql.DB
+	secure            bool
+	origin            string
+	extDir            string
+	trustedProxies    []netip.Prefix
+	extensionOrigins  []string
+	allowAnyExtension bool
+	mu                sync.Mutex
+	attempts          map[string]attempt
+	metadataSlots     chan struct{}
+	dummyHash         []byte
 }
 
 func defaultTrustedProxies() []netip.Prefix {
@@ -145,6 +158,157 @@ func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
 		}
 	}
 	return prefixes, nil
+}
+
+func parseExtensionOrigins(raw string) ([]string, bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, true, nil
+	}
+	if strings.EqualFold(trimmed, "none") || strings.EqualFold(trimmed, "off") {
+		return nil, false, nil
+	}
+	var origins []string
+	var allowAny bool
+	for part := range strings.SplitSeq(trimmed, ",") {
+		item := strings.TrimRight(strings.TrimSpace(part), "/")
+		if item == "" {
+			continue
+		}
+		if item == "chrome-extension://*" || strings.EqualFold(item, "any-extension") {
+			allowAny = true
+			continue
+		}
+		if !extensionOriginPattern.MatchString(item) {
+			return nil, false, fmt.Errorf("无效的 ALLOWED_EXTENSION_ORIGINS 项 %q（需为 chrome-extension://<32位扩展ID>、chrome-extension://* 或 none）", item)
+		}
+		if !slices.Contains(origins, item) {
+			origins = append(origins, item)
+		}
+	}
+	return origins, allowAny, nil
+}
+
+func (a *App) extensionDir() string {
+	return cmp.Or(a.extDir, "dist-ext")
+}
+
+func (a *App) hasExtensionBundle() bool {
+	info, err := os.Stat(filepath.Join(a.extensionDir(), "manifest.json"))
+	return err == nil && !info.IsDir()
+}
+
+func (a *App) effectiveOrigin(r *http.Request) string {
+	if a.origin != "" {
+		return a.origin
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if remote, _ := parseRemoteAddr(r.RemoteAddr); remote.IsValid() && a.isTrustedProxy(remote) {
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			scheme = "https"
+		}
+	}
+	return scheme + "://" + r.Host
+}
+
+func (a *App) downloadExtension(w http.ResponseWriter, r *http.Request, _ User) {
+	if !a.hasExtensionBundle() {
+		fail(w, 404, "服务端未包含扩展包，请先执行 npm run build:ext")
+		return
+	}
+	dir := a.extensionDir()
+	rootFS := os.DirFS(dir)
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	err := fs.WalkDir(rootFS, ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || p == "config.json" {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		hdr, err := zip.FileInfoHeader(info)
+		if err != nil {
+			return err
+		}
+		hdr.Name = p
+		hdr.Method = zip.Deflate
+		dst, err := zw.CreateHeader(hdr)
+		if err != nil {
+			return err
+		}
+		src, err := rootFS.Open(p)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		_, err = io.Copy(dst, src)
+		return err
+	})
+	if err != nil {
+		log.Print(err)
+		fail(w, 500, "打包扩展失败，请重试")
+		return
+	}
+	cfg, err := json.MarshalIndent(struct {
+		DefaultServerURL string `json:"defaultServerUrl"`
+	}{DefaultServerURL: a.effectiveOrigin(r)}, "", "  ")
+	if err != nil {
+		fail(w, 500, "生成扩展配置失败")
+		return
+	}
+	cfg = append(cfg, '\n')
+	cfgWriter, err := zw.CreateHeader(&zip.FileHeader{
+		Name:     "config.json",
+		Method:   zip.Deflate,
+		Modified: time.Now().UTC(),
+	})
+	if err != nil {
+		fail(w, 500, "写入扩展配置失败")
+		return
+	}
+	if _, err = cfgWriter.Write(cfg); err != nil {
+		fail(w, 500, "写入扩展配置失败")
+		return
+	}
+	if err = zw.Close(); err != nil {
+		log.Print(err)
+		fail(w, 500, "封装扩展压缩包失败")
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="homepage-newtab-extension.zip"`)
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (a *App) isAllowedExtensionOrigin(origin string) bool {
+	if !extensionOriginPattern.MatchString(origin) {
+		return false
+	}
+	return a.allowAnyExtension || slices.Contains(a.extensionOrigins, origin)
+}
+
+func requestSessionToken(r *http.Request) (string, bool) {
+	if raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		if token := strings.TrimSpace(raw); token != "" {
+			return token, true
+		}
+	}
+	if c, err := r.Cookie("session"); err == nil && c.Value != "" {
+		return c.Value, false
+	}
+	return "", false
 }
 
 func (a *App) isTrustedProxy(addr netip.Addr) bool {
@@ -274,22 +438,22 @@ func (a *App) setSessionCookie(w http.ResponseWriter, token string, expires time
 	maxAge := max(int(time.Until(expires).Seconds()), 1)
 	http.SetCookie(w, &http.Cookie{Name: "session", Value: token, Path: "/", HttpOnly: true, Secure: a.secure, SameSite: http.SameSiteStrictMode, MaxAge: maxAge, Expires: expires})
 }
-func (a *App) sessionUser(r *http.Request) (User, string, time.Time, error) {
+func (a *App) sessionUser(r *http.Request) (User, string, time.Time, bool, error) {
 	var u User
-	c, err := r.Cookie("session")
-	if err != nil {
-		return u, "", time.Time{}, err
+	token, isBearer := requestSessionToken(r)
+	if token == "" {
+		return u, "", time.Time{}, false, http.ErrNoCookie
 	}
 	var expiresUnix int64
-	err = a.db.QueryRowContext(r.Context(), `SELECT u.id,u.username,u.admin,s.expires FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?`, tokenHash(c.Value), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.Admin, &expiresUnix)
-	return u, c.Value, time.Unix(expiresUnix, 0), err
+	err := a.db.QueryRowContext(r.Context(), `SELECT u.id,u.username,u.admin,s.expires FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?`, tokenHash(token), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.Admin, &expiresUnix)
+	return u, token, time.Unix(expiresUnix, 0), isBearer, err
 }
 func (a *App) auth(next func(http.ResponseWriter, *http.Request, User)) http.HandlerFunc {
 	return a.authSession(true, next)
 }
 func (a *App) authSession(renew bool, next func(http.ResponseWriter, *http.Request, User)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		u, token, expires, err := a.sessionUser(r)
+		u, token, expires, isBearer, err := a.sessionUser(r)
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, http.ErrNoCookie) {
 			fail(w, 401, "请先登录")
 			return
@@ -303,7 +467,7 @@ func (a *App) authSession(renew bool, next func(http.ResponseWriter, *http.Reque
 			nextExpires := time.Now().Add(sessionTTL)
 			if _, err := a.db.ExecContext(r.Context(), "UPDATE sessions SET expires=? WHERE token=?", nextExpires.Unix(), tokenHash(token)); err != nil {
 				log.Print(err)
-			} else {
+			} else if !isBearer {
 				a.setSessionCookie(w, token, nextExpires)
 			}
 		}
@@ -321,12 +485,14 @@ func (a *App) routes() http.Handler {
 	})
 	mux.HandleFunc("POST /api/login", a.login)
 	mux.HandleFunc("POST /api/logout", a.authSession(false, func(w http.ResponseWriter, r *http.Request, u User) {
-		c, _ := r.Cookie("session")
-		if _, err := a.db.ExecContext(r.Context(), "DELETE FROM sessions WHERE token=?", tokenHash(c.Value)); err != nil {
+		token, isBearer := requestSessionToken(r)
+		if _, err := a.db.ExecContext(r.Context(), "DELETE FROM sessions WHERE token=?", tokenHash(token)); err != nil {
 			fail(w, 500, "退出失败，请重试")
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: a.secure, SameSite: http.SameSiteStrictMode})
+		if !isBearer {
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: a.secure, SameSite: http.SameSiteStrictMode})
+		}
 		send(w, 200, map[string]bool{"ok": true})
 	}))
 	mux.HandleFunc("GET /api/me", a.auth(func(w http.ResponseWriter, r *http.Request, u User) { send(w, 200, u) }))
@@ -335,8 +501,9 @@ func (a *App) routes() http.Handler {
 		if !ok {
 			return
 		}
-		send(w, 200, SessionBootstrap{User: u, Library: lib})
+		send(w, 200, SessionBootstrap{User: u, Library: lib, ExtensionAvailable: a.hasExtensionBundle()})
 	}))
+	mux.HandleFunc("GET /api/extension.zip", a.auth(a.downloadExtension))
 	mux.HandleFunc("GET /api/library", a.auth(a.getLibrary))
 	mux.HandleFunc("PUT /api/library", a.auth(a.putLibrary))
 	mux.HandleFunc("POST /api/metadata", a.auth(a.metadata))
@@ -423,8 +590,22 @@ func (a *App) routes() http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
-		if strings.HasPrefix(r.URL.Path, "/api/") {
+		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
+		origin := r.Header.Get("Origin")
+		extOriginAllowed := isAPI && a.isAllowedExtensionOrigin(origin)
+		if isAPI {
 			w.Header().Set("Cache-Control", "no-store")
+			if extOriginAllowed {
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+				w.Header().Set("Access-Control-Max-Age", "600")
+				if r.Method == http.MethodOptions {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			}
 		}
 		if r.Method != "GET" && r.Method != "HEAD" {
 			scheme := "http"
@@ -435,7 +616,8 @@ func (a *App) routes() http.Handler {
 			if a.origin != "" {
 				expected = a.origin
 			}
-			if r.Header.Get("Origin") != expected || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			originOK := origin == expected || extOriginAllowed
+			if !originOK || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 				fail(w, 403, "请求来源不匹配，请从配置的站点地址访问")
 				return
 			}
@@ -558,9 +740,15 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.clearAttempt("login:" + ip)
-	a.setSessionCookie(w, token, expires)
+	isExtension := a.isAllowedExtensionOrigin(r.Header.Get("Origin"))
+	resp := SessionBootstrap{User: u, Library: lib, ExtensionAvailable: a.hasExtensionBundle()}
+	if isExtension {
+		resp.Token = token
+	} else {
+		a.setSessionCookie(w, token, expires)
+	}
 	log.Printf("login succeeded: ip=%s username=%q", ip, u.Username)
-	send(w, 200, SessionBootstrap{User: u, Library: lib})
+	send(w, 200, resp)
 }
 func validURL(raw string) bool {
 	if len(raw) > 4096 || strings.TrimSpace(raw) != raw {
@@ -746,11 +934,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	extOrigins, allowAnyExt, err := parseExtensionOrigins(os.Getenv("ALLOWED_EXTENSION_ORIGINS"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	dummy, err := bcrypt.GenerateFromPassword([]byte(rand.Text()), bcrypt.DefaultCost)
 	if err != nil {
 		log.Fatal(err)
 	}
-	a := &App{db: db, secure: os.Getenv("COOKIE_SECURE") == "true", origin: strings.TrimRight(os.Getenv("APP_ORIGIN"), "/"), trustedProxies: trustedProxies, attempts: map[string]attempt{}, metadataSlots: make(chan struct{}, 4), dummyHash: dummy}
+	a := &App{db: db, secure: os.Getenv("COOKIE_SECURE") == "true", origin: strings.TrimRight(os.Getenv("APP_ORIGIN"), "/"), trustedProxies: trustedProxies, extensionOrigins: extOrigins, allowAnyExtension: allowAnyExt, attempts: map[string]attempt{}, metadataSlots: make(chan struct{}, 4), dummyHash: dummy}
 	var count int
 	if err = db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
 		log.Fatal(err)
