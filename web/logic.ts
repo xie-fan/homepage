@@ -23,7 +23,50 @@ export type SplitNode = {
   children: LayoutNode[];
 };
 export type LayoutNode = PaneNode | SplitNode;
-export type Settings = { desktop: Grid; mobile: Grid; layout?: LayoutNode };
+export type BackgroundMode = 'default' | 'color' | 'image';
+export type BackgroundFit = 'cover' | 'contain';
+export type BackgroundSettings = {
+  mode: BackgroundMode;
+  color?: string;
+  fit?: BackgroundFit;
+  scrim?: number;
+};
+export type BackgroundImage = {
+  id: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  width?: number;
+  height?: number;
+  selected: boolean;
+  fit?: '' | BackgroundFit;
+  posX: number;
+  posY: number;
+  zoom: number;
+  url: string;
+  createdAt: number;
+};
+export type BackgroundRejected = {
+  filename: string;
+  reason: string;
+};
+export type BackgroundUploadResult = {
+  items: BackgroundImage[];
+  rejected: BackgroundRejected[];
+};
+export type BackgroundRandomResult = {
+  item: BackgroundImage | null;
+  totalSelected: number;
+};
+export type BackgroundPrefUpdate = {
+  id: string;
+  selected: boolean;
+  fit: '' | BackgroundFit;
+  posX: number;
+  posY: number;
+  zoom: number;
+};
+export type Settings = { desktop: Grid; mobile: Grid; layout?: LayoutNode; background?: BackgroundSettings };
 export type Library = { version: number; bookmarks: Bookmark[]; settings: Settings };
 export type User = { id: number; username: string; admin: boolean };
 export type SessionBootstrap = User & { library: Library; token?: string; extensionAvailable?: boolean };
@@ -34,6 +77,143 @@ export const MAX_LAYOUT_REGIONS = 12;
 export const MAX_LAYOUT_DEPTH = 6;
 export const MIN_SPLIT_SIZE = 12;
 const HARD_MIN_SPLIT_SIZE = 5;
+
+export const DEFAULT_BACKGROUND_COLOR = '#1e293b';
+export const DEFAULT_IMAGE_SCRIM = 18;
+export const MAX_BACKGROUND_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_BACKGROUND_FILES_PER_USER = 50;
+export const ACCEPTED_BACKGROUND_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+]);
+export const PRESET_BACKGROUND_COLORS = [
+  { hex: '#f7f8fa', label: '浅灰白' },
+  { hex: '#f4efe6', label: '暖米纸' },
+  { hex: '#eaf2ec', label: '淡青绿' },
+  { hex: '#e9eff9', label: '雾蓝' },
+  { hex: '#f5ebf2', label: '柔粉雾' },
+  { hex: '#2a3342', label: '石板蓝' },
+  { hex: '#14181f', label: '深炭黑' },
+  { hex: '#1c2b26', label: '深森绿' },
+  { hex: '#282035', label: '暮紫' },
+  { hex: '#2d241e', label: '深胡桃' },
+] as const;
+
+export function normalizeHexColor(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const expanded = trimmed
+      .split('')
+      .map(ch => ch + ch)
+      .join('');
+    return `#${expanded.toLowerCase()}`;
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return `#${trimmed.toLowerCase()}`;
+  }
+  return null;
+}
+
+export function colorRelativeLuminance(hex: string): number {
+  const normalized = normalizeHexColor(hex);
+  if (!normalized) return 0.9;
+  const r = parseInt(normalized.slice(1, 3), 16) / 255;
+  const g = parseInt(normalized.slice(3, 5), 16) / 255;
+  const b = parseInt(normalized.slice(5, 7), 16) / 255;
+  const linear = (c: number) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+}
+
+export function backgroundToneForColor(hex: string): 'light' | 'dark' {
+  // Matches WCAG 2.1 AA contrast midpoint (relative luminance 0.17913).
+  return colorRelativeLuminance(hex) > 0.17913 ? 'light' : 'dark';
+}
+
+export function resolveEffectiveFit(
+  image: Pick<BackgroundImage, 'fit'>,
+  settings?: BackgroundSettings,
+): BackgroundFit {
+  if (image.fit === 'cover' || image.fit === 'contain') return image.fit;
+  return settings?.fit === 'contain' ? 'contain' : 'cover';
+}
+
+export function aspectMismatchRatio(imgW: number, imgH: number, viewW: number, viewH: number): number {
+  if (imgW <= 0 || imgH <= 0 || viewW <= 0 || viewH <= 0) return 1;
+  const imgRatio = imgW / imgH;
+  const viewRatio = viewW / viewH;
+  return Math.max(imgRatio / viewRatio, viewRatio / imgRatio);
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+export function computeCoverPanPosition(params: {
+  naturalW: number;
+  naturalH: number;
+  boxW: number;
+  boxH: number;
+  zoom: number;
+  startPosX: number;
+  startPosY: number;
+  deltaX: number;
+  deltaY: number;
+}): { posX: number; posY: number } {
+  const { naturalW, naturalH, boxW, boxH, zoom, startPosX, startPosY, deltaX, deltaY } = params;
+  if (naturalW <= 0 || naturalH <= 0 || boxW <= 0 || boxH <= 0) {
+    return { posX: clampNumber(startPosX, 0, 100), posY: clampNumber(startPosY, 0, 100) };
+  }
+  const safeZoom = clampNumber(zoom, 1, 2.5);
+  const baseScale = Math.max(boxW / naturalW, boxH / naturalH);
+  const overflowX = naturalW * baseScale * safeZoom - boxW;
+  const overflowY = naturalH * baseScale * safeZoom - boxH;
+  const nextX = overflowX > 0.5 ? clampNumber(startPosX - (deltaX / overflowX) * 100, 0, 100) : 50;
+  const nextY = overflowY > 0.5 ? clampNumber(startPosY - (deltaY / overflowY) * 100, 0, 100) : 50;
+  return {
+    posX: Math.round(nextX * 10) / 10,
+    posY: Math.round(nextY * 10) / 10,
+  };
+}
+
+export function backgroundImageCSS(
+  image: Pick<BackgroundImage, 'fit' | 'posX' | 'posY' | 'zoom'>,
+  settings?: BackgroundSettings,
+): {
+  objectFit: BackgroundFit;
+  objectPosition: string;
+  transform?: string;
+  transformOrigin?: string;
+} {
+  const fit = resolveEffectiveFit(image, settings);
+  if (fit === 'contain') {
+    return {
+      objectFit: 'contain',
+      objectPosition: '50% 50%',
+    };
+  }
+  const posX = clampNumber(Number.isFinite(image.posX) ? image.posX : 50, 0, 100);
+  const posY = clampNumber(Number.isFinite(image.posY) ? image.posY : 50, 0, 100);
+  const zoom = clampNumber(Number.isFinite(image.zoom) ? image.zoom : 1, 1, 2.5);
+  return {
+    objectFit: 'cover',
+    objectPosition: `${posX}% ${posY}%`,
+    ...(zoom > 1.001
+      ? {
+          transform: `scale(${zoom})`,
+          transformOrigin: `${posX}% ${posY}%`,
+        }
+      : {}),
+  };
+}
+
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export type PresetId =
   | 'single'
@@ -726,6 +906,60 @@ let apiClientConfig: ApiClientConfig = {
 
 export function configureApiClient(config: ApiClientConfig): void {
   apiClientConfig = config;
+}
+
+export function resolveApiMediaUrl(path: string): string {
+  return `${apiClientConfig.getBaseUrl()}${path}`;
+}
+
+export async function fetchAuthMediaBlob(path: string, signal?: AbortSignal): Promise<Blob> {
+  const base = apiClientConfig.getBaseUrl();
+  const token = apiClientConfig.getToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${base}${path}`, { headers, signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    throw new Error('图片加载失败，请检查网络连接');
+  }
+  if (!response.ok) {
+    throw new APIError('无法加载背景图片', response.status);
+  }
+  return response.blob();
+}
+
+export async function uploadBackgroundFiles(files: File[]): Promise<BackgroundUploadResult> {
+  const base = apiClientConfig.getBaseUrl();
+  const token = apiClientConfig.getToken();
+  const form = new FormData();
+  for (const file of files) {
+    form.append('files', file);
+  }
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${base}/api/backgrounds`, {
+      method: 'POST',
+      headers,
+      body: form,
+    });
+  } catch {
+    throw new Error(
+      base
+        ? `无法连接到服务器（${base}），请检查地址、网络或服务端 ALLOWED_EXTENSION_ORIGINS 配置`
+        : '网络连接失败，请稍后重试',
+    );
+  }
+  const data = await response.json().catch(() => ({ error: '服务器响应无效，请稍后重试' }));
+  if (!response.ok) throw new APIError(data.error || '上传失败', response.status);
+  return data as BackgroundUploadResult;
 }
 
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {

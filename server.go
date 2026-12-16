@@ -78,9 +78,10 @@ type LayoutNode struct {
 	Children  []LayoutNode `json:"children,omitempty"`
 }
 type Settings struct {
-	Desktop Grid        `json:"desktop"`
-	Mobile  Grid        `json:"mobile"`
-	Layout  *LayoutNode `json:"layout,omitzero"`
+	Desktop    Grid                `json:"desktop"`
+	Mobile     Grid                `json:"mobile"`
+	Layout     *LayoutNode         `json:"layout,omitzero"`
+	Background *BackgroundSettings `json:"background,omitzero"`
 }
 type Library struct {
 	Version   int64      `json:"version"`
@@ -105,6 +106,7 @@ type attempt struct {
 
 type App struct {
 	db                *sql.DB
+	dataDir           string
 	secure            bool
 	origin            string
 	extDir            string
@@ -396,7 +398,24 @@ func openDB(path string) (*sql.DB, error) {
 	db.SetMaxOpenConns(1)
 	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
 	CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password BLOB NOT NULL, admin INTEGER NOT NULL DEFAULT 0, library TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0);
-	CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);`)
+	CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+	CREATE TABLE IF NOT EXISTS backgrounds (
+		id TEXT PRIMARY KEY,
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		filename TEXT NOT NULL,
+		storage_name TEXT NOT NULL,
+		mime_type TEXT NOT NULL,
+		size INTEGER NOT NULL,
+		width INTEGER NOT NULL DEFAULT 0,
+		height INTEGER NOT NULL DEFAULT 0,
+		selected INTEGER NOT NULL DEFAULT 1,
+		fit TEXT NOT NULL DEFAULT '',
+		pos_x REAL NOT NULL DEFAULT 50,
+		pos_y REAL NOT NULL DEFAULT 50,
+		zoom REAL NOT NULL DEFAULT 1,
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_backgrounds_user_created ON backgrounds(user_id, created_at DESC);`)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -520,6 +539,12 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /api/extension.zip", a.auth(a.downloadExtension))
 	mux.HandleFunc("GET /api/library", a.auth(a.getLibrary))
 	mux.HandleFunc("PUT /api/library", a.auth(a.putLibrary))
+	mux.HandleFunc("GET /api/backgrounds", a.auth(a.listBackgrounds))
+	mux.HandleFunc("POST /api/backgrounds", a.auth(a.uploadBackgrounds))
+	mux.HandleFunc("GET /api/backgrounds/random", a.auth(a.randomBackground))
+	mux.HandleFunc("PUT /api/backgrounds/preferences", a.auth(a.updateBackgroundPreferences))
+	mux.HandleFunc("DELETE /api/backgrounds/{id}", a.auth(a.deleteBackground))
+	mux.HandleFunc("GET /api/backgrounds/{id}/file", a.auth(a.serveBackgroundFile))
 	mux.HandleFunc("POST /api/metadata", a.auth(a.metadata))
 	mux.HandleFunc("POST /api/users", a.auth(func(w http.ResponseWriter, r *http.Request, u User) {
 		if !u.Admin {
@@ -607,7 +632,7 @@ func (a *App) routes() http.Handler {
 		}
 		w.Header().Set(
 			"Content-Security-Policy",
-			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "+a.frameAncestorsDirective()+"; form-action 'self'",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; "+a.frameAncestorsDirective()+"; form-action 'self'",
 		)
 		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
 		origin := r.Header.Get("Origin")
@@ -617,7 +642,7 @@ func (a *App) routes() http.Handler {
 			if extOriginAllowed {
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 				w.Header().Set("Access-Control-Max-Age", "600")
 				if r.Method == http.MethodOptions {
@@ -636,7 +661,10 @@ func (a *App) routes() http.Handler {
 				expected = a.origin
 			}
 			originOK := origin == expected || extOriginAllowed
-			if !originOK || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			ct := r.Header.Get("Content-Type")
+			contentTypeOK := strings.HasPrefix(ct, "application/json") ||
+				(r.Method == http.MethodPost && r.URL.Path == "/api/backgrounds" && strings.HasPrefix(ct, "multipart/form-data;"))
+			if !originOK || !contentTypeOK {
 				fail(w, 403, "请求来源不匹配，请从配置的站点地址访问")
 				return
 			}
@@ -849,6 +877,9 @@ func validateLibrary(lib Library) error {
 	if lib.Settings.Mobile.Columns < 2 || lib.Settings.Mobile.Columns > 6 || lib.Settings.Mobile.Rows < 1 || lib.Settings.Mobile.Rows > 8 {
 		return errors.New("手机布局支持 2–6 列、1–8 行")
 	}
+	if err := validateBackgroundSettings(lib.Settings.Background); err != nil {
+		return err
+	}
 	var regionIDs map[string]bool
 	if lib.Settings.Layout != nil {
 		nodeIDs := map[string]bool{}
@@ -967,7 +998,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	a := &App{db: db, secure: os.Getenv("COOKIE_SECURE") == "true", origin: strings.TrimRight(os.Getenv("APP_ORIGIN"), "/"), trustedProxies: trustedProxies, extensionOrigins: extOrigins, allowAnyExtension: allowAnyExt, attempts: map[string]attempt{}, metadataSlots: make(chan struct{}, 4), dummyHash: dummy}
+	a := &App{db: db, dataDir: filepath.Dir(path), secure: os.Getenv("COOKIE_SECURE") == "true", origin: strings.TrimRight(os.Getenv("APP_ORIGIN"), "/"), trustedProxies: trustedProxies, extensionOrigins: extOrigins, allowAnyExtension: allowAnyExt, attempts: map[string]attempt{}, metadataSlots: make(chan struct{}, 4), dummyHash: dummy}
 	var count int
 	if err = db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
 		log.Fatal(err)
@@ -979,7 +1010,7 @@ func main() {
 		log.Print("Initial administrator created")
 	}
 	addr := cmp.Or(os.Getenv("LISTEN_ADDR"), "127.0.0.1:8080")
-	srv := &http.Server{Addr: addr, Handler: a.routes(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	srv := &http.Server{Addr: addr, Handler: a.routes(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 60 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {

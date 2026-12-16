@@ -22,6 +22,12 @@ import {
   materializeBookmarksForLayout,
   canSplitPane,
   MAX_LAYOUT_REGIONS,
+  normalizeHexColor,
+  backgroundToneForColor,
+  resolveEffectiveFit,
+  aspectMismatchRatio,
+  computeCoverPanPosition,
+  backgroundImageCSS,
   type Bookmark,
   type LayoutNode,
 } from './logic.ts';
@@ -169,4 +175,63 @@ test('presets preserve existing panes and region bookmark moves stay independent
   assert.ok(collapsed.bookmarks.every(b => b.regionId === r1));
   const reopened = materializeBookmarksForLayout(collapsed.bookmarks, twoCols, overrides);
   assert.equal(reopened.bookmarks.filter(b => b.regionId === r2).length, 3);
+});
+
+test('background color contrast, aspect mismatch, and cover crop panning math', () => {
+  assert.equal(normalizeHexColor('#ABC'), '#aabbcc');
+  assert.equal(normalizeHexColor('1E293B'), '#1e293b');
+  assert.equal(normalizeHexColor('#12345'), null);
+  assert.equal(normalizeHexColor('rgb(0,0,0)'), null);
+
+  assert.equal(backgroundToneForColor('#f7f8fa'), 'light');
+  assert.equal(backgroundToneForColor('#14181f'), 'dark');
+  assert.equal(backgroundToneForColor('#285fde'), 'dark');
+  assert.equal(backgroundToneForColor('#ffe066'), 'light');
+
+  assert.equal(resolveEffectiveFit({ fit: '' }, { mode: 'image', fit: 'contain' }), 'contain');
+  assert.equal(resolveEffectiveFit({ fit: 'cover' }, { mode: 'image', fit: 'contain' }), 'cover');
+  assert.equal(resolveEffectiveFit({ fit: '' }, undefined), 'cover');
+
+  assert.equal(aspectMismatchRatio(1920, 1080, 1440, 810), 1);
+  assert.ok(aspectMismatchRatio(1080, 1920, 1920, 1080) > 3.1);
+
+  // Portrait image (100x200) inside 200x200 square box at zoom=1 -> scaled to 200x400 -> overflowY = 200.
+  // Dragging upward by 50px moves posY from 50% to 75%, while posX stays locked at 50%.
+  const panned = computeCoverPanPosition({
+    naturalW: 100,
+    naturalH: 200,
+    boxW: 200,
+    boxH: 200,
+    zoom: 1,
+    startPosX: 50,
+    startPosY: 50,
+    deltaX: 30,
+    deltaY: -50,
+  });
+  assert.deepEqual(panned, { posX: 50, posY: 75 });
+
+  // Zooming to 2x on same image creates horizontal overflow too (400 - 200 = 200).
+  const zoomedPan = computeCoverPanPosition({
+    naturalW: 100,
+    naturalH: 200,
+    boxW: 200,
+    boxH: 200,
+    zoom: 2,
+    startPosX: 50,
+    startPosY: 50,
+    deltaX: 100,
+    deltaY: 0,
+  });
+  assert.deepEqual(zoomedPan, { posX: 0, posY: 50 });
+
+  assert.deepEqual(backgroundImageCSS({ fit: 'contain', posX: 10, posY: 20, zoom: 1.8 }), {
+    objectFit: 'contain',
+    objectPosition: '50% 50%',
+  });
+  assert.deepEqual(backgroundImageCSS({ fit: 'cover', posX: 25, posY: 75, zoom: 1.5 }), {
+    objectFit: 'cover',
+    objectPosition: '25% 75%',
+    transform: 'scale(1.5)',
+    transformOrigin: '25% 75%',
+  });
 });

@@ -10,7 +10,7 @@ FROM golang:1.26-alpine AS api
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY server.go metadata.go ./
+COPY server.go metadata.go background.go ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /homepage .
 
 FROM alpine:3.23

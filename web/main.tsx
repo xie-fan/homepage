@@ -32,11 +32,16 @@ import {
   Pencil,
   ArrowLeft,
   Puzzle,
+  Image as ImageIcon,
+  Shuffle,
 } from 'lucide-react';
 import {
+  DEFAULT_BACKGROUND_COLOR,
   api,
   APIError,
   applyLayoutPreset,
+  backgroundImageCSS,
+  backgroundToneForColor,
   cleanLayoutForSave,
   cloneLayout,
   collectPanes,
@@ -57,6 +62,10 @@ import {
   updatePane,
   upsertBookmarkInRegion,
   utf8Length,
+  type BackgroundImage,
+  type BackgroundMode,
+  type BackgroundRandomResult,
+  type BackgroundSettings,
   type Bookmark,
   type LayoutNode,
   type Library,
@@ -68,6 +77,8 @@ import {
   type User,
 } from './logic';
 import { Login, BookmarkEditor, SettingsDialog, AccountDialog, DeleteDialog, ExtensionDialog } from './dialogs';
+import { BackgroundDialog } from './background-dialog';
+import { useAuthMediaSrc } from './media';
 import { LayoutEditorBar, MobileLayoutEditor, PaneEditToolbar, SplitDivider } from './layout-editor';
 import { createFilterMotionRegistry, useBookmarkGridMotion, type FilterMotionRegistry } from './grid-motion';
 import {
@@ -81,8 +92,48 @@ import './styles.css';
 
 type Dialog =
   | { type: 'add'; regionId?: string }
-  | { type: 'settings' | 'account' | 'extension' }
+  | { type: 'settings' | 'background' | 'account' | 'extension' }
   | { type: 'edit' | 'delete'; bookmark: Bookmark };
+
+function BackgroundLayer({
+  image,
+  settings,
+  loaded,
+  onLoad,
+  onError,
+}: {
+  image: BackgroundImage | null;
+  settings?: BackgroundSettings;
+  loaded: boolean;
+  onLoad: () => void;
+  onError: () => void;
+}) {
+  const { src, error } = useAuthMediaSrc(image?.url);
+  useEffect(() => {
+    if (error && image) onError();
+  }, [error, image, onError]);
+  const scrim = settings?.scrim ?? 0;
+  const imgStyle = image ? backgroundImageCSS(image, settings) : undefined;
+  return (
+    <div className="app-bg-layer" aria-hidden="true">
+      {image && src ? (
+        <img
+          key={image.id}
+          src={src}
+          alt=""
+          className={`app-bg-image ${loaded ? 'is-loaded' : ''}`}
+          style={imgStyle}
+          fetchPriority="high"
+          decoding="async"
+          draggable={false}
+          onLoad={onLoad}
+          onError={onError}
+        />
+      ) : null}
+      {image && scrim > 0 ? <div className="app-bg-scrim" style={{ opacity: scrim / 100 }} /> : null}
+    </div>
+  );
+}
 
 const PANE_DROP_PREFIX = 'pane:';
 const supportsPopover = typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
@@ -623,6 +674,17 @@ function Workspace({
   dialogOpenRef.current = !!dialog;
   const [editMode, setEditMode] = useState(false);
 
+  // Background state: random image fetched from API on page open when in image mode.
+  const bgSettings = library.settings.background;
+  const bgMode: BackgroundMode = bgSettings?.mode || 'default';
+  const [activeBgImage, setActiveBgImage] = useState<BackgroundImage | null>(null);
+  const activeBgImageRef = useRef<BackgroundImage | null>(null);
+  activeBgImageRef.current = activeBgImage;
+  const [bgTotalSelected, setBgTotalSelected] = useState(0);
+  const [bgImageLoaded, setBgImageLoaded] = useState(false);
+  const skipNextAutoRandomRef = useRef(false);
+  const bgRetryRef = useRef(false);
+
   // Live visual layout editor state.
   const [layoutEditMode, setLayoutEditMode] = useState(false);
   const layoutEditModeRef = useRef(false);
@@ -677,6 +739,98 @@ function Workspace({
       else setError((err as Error).message);
     }
   }, [replace, signedOut]);
+
+  const fetchRandomBackground = useCallback(
+    async (excludeId?: string) => {
+      try {
+        const qs = excludeId ? `?exclude=${encodeURIComponent(excludeId)}` : '';
+        const res = await api<BackgroundRandomResult>(`/backgrounds/random${qs}`);
+        setBgTotalSelected(res.totalSelected || 0);
+        if (res.item) {
+          setActiveBgImage(prev => {
+            if (prev?.id !== res.item!.id) setBgImageLoaded(false);
+            return res.item;
+          });
+        } else {
+          setActiveBgImage(null);
+          setBgImageLoaded(false);
+        }
+      } catch (err) {
+        if (err instanceof APIError && err.status === 401) signedOut('登录状态已失效，请重新登录');
+      }
+    },
+    [signedOut],
+  );
+
+  // Fetch a random background image from server whenever opening the page in image mode
+  // or switching into image mode.
+  useEffect(() => {
+    if (bgMode !== 'image') {
+      setActiveBgImage(null);
+      setBgImageLoaded(false);
+      setBgTotalSelected(0);
+      bgRetryRef.current = false;
+      return;
+    }
+    if (skipNextAutoRandomRef.current) {
+      skipNextAutoRandomRef.current = false;
+      return;
+    }
+    bgRetryRef.current = false;
+    void fetchRandomBackground();
+  }, [bgMode, fetchRandomBackground]);
+
+  const effectiveBgColor =
+    bgMode === 'color' ? bgSettings?.color || DEFAULT_BACKGROUND_COLOR : bgSettings?.color || '';
+  const hasVisibleBgImage = bgMode === 'image' && Boolean(activeBgImage);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const metaTheme = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    const defaultThemeColor = () => (matchMedia('(prefers-color-scheme: dark)').matches ? '#14181f' : '#f7f8fa');
+    if (bgMode === 'color' && effectiveBgColor) {
+      root.dataset.bgMode = 'color';
+      root.dataset.bgTone = backgroundToneForColor(effectiveBgColor);
+      delete root.dataset.bgHasImage;
+      root.style.setProperty('--custom-bg', effectiveBgColor);
+      if (metaTheme) metaTheme.content = effectiveBgColor;
+    } else if (bgMode === 'image') {
+      root.dataset.bgMode = 'image';
+      if (hasVisibleBgImage) root.dataset.bgHasImage = 'true';
+      else delete root.dataset.bgHasImage;
+      if (effectiveBgColor) {
+        root.dataset.bgTone = backgroundToneForColor(effectiveBgColor);
+        root.style.setProperty('--custom-bg', effectiveBgColor);
+        if (metaTheme) metaTheme.content = effectiveBgColor;
+      } else {
+        delete root.dataset.bgTone;
+        root.style.removeProperty('--custom-bg');
+        if (metaTheme) metaTheme.content = defaultThemeColor();
+      }
+    } else {
+      delete root.dataset.bgMode;
+      delete root.dataset.bgTone;
+      delete root.dataset.bgHasImage;
+      root.style.removeProperty('--custom-bg');
+      if (metaTheme) metaTheme.content = defaultThemeColor();
+    }
+    return () => {
+      delete root.dataset.bgMode;
+      delete root.dataset.bgTone;
+      delete root.dataset.bgHasImage;
+      root.style.removeProperty('--custom-bg');
+    };
+  }, [bgMode, effectiveBgColor, hasVisibleBgImage]);
+
+  const handleBgImageError = useCallback(() => {
+    if (!bgRetryRef.current && activeBgImageRef.current) {
+      bgRetryRef.current = true;
+      void fetchRandomBackground(activeBgImageRef.current.id);
+    } else {
+      setActiveBgImage(null);
+      setBgImageLoaded(false);
+    }
+  }, [fetchRandomBackground]);
 
   useEffect(() => {
     const media = matchMedia('(max-width: 700px)');
@@ -1242,6 +1396,35 @@ function Workspace({
     return res;
   }
 
+  const handleBackgroundSaved = useCallback(
+    (nextBg: BackgroundSettings, savedImages: BackgroundImage[], preferredPreview?: BackgroundImage) => {
+      if (nextBg.mode !== 'image') {
+        setActiveBgImage(null);
+        setBgImageLoaded(false);
+        setBgTotalSelected(0);
+        return;
+      }
+      const selectedList = savedImages.filter(it => it.selected);
+      setBgTotalSelected(selectedList.length);
+      if (preferredPreview) {
+        setActiveBgImage(prev => {
+          if (prev?.id !== preferredPreview.id) setBgImageLoaded(false);
+          return preferredPreview;
+        });
+        return;
+      }
+      const existingActive = activeBgImageRef.current
+        ? selectedList.find(it => it.id === activeBgImageRef.current!.id)
+        : undefined;
+      if (existingActive) {
+        setActiveBgImage(existingActive);
+      } else {
+        void fetchRandomBackground();
+      }
+    },
+    [fetchRandomBackground],
+  );
+
   const desktopDefaultCols = library.settings.desktop.columns || 8;
   const mobileDefaultCols = library.settings.mobile.columns || 4;
   const activeBookmark = bookmarks.find(b => b.id === dragID);
@@ -1330,7 +1513,17 @@ function Workspace({
   const defaultAddRegionId = mobile ? activeMobilePane?.id : panes[0]?.id;
 
   return (
-    <div className={`app-shell ${panes.length > 1 ? 'is-multi-region' : ''} ${layoutEditMode ? 'is-layout-editing' : ''}`}>
+    <>
+      {bgMode === 'image' ? (
+        <BackgroundLayer
+          image={activeBgImage}
+          settings={bgSettings}
+          loaded={bgImageLoaded}
+          onLoad={() => setBgImageLoaded(true)}
+          onError={handleBgImageError}
+        />
+      ) : null}
+      <div className={`app-shell ${panes.length > 1 ? 'is-multi-region' : ''} ${layoutEditMode ? 'is-layout-editing' : ''}`}>
       <div className="chrome-slot">
         <header className={`topbar ${layoutEditMode && !mobile ? 'is-masked' : ''}`} aria-hidden={(layoutEditMode && !mobile) || undefined}>
           <div
@@ -1494,6 +1687,40 @@ function Workspace({
                     <LayoutGrid size={16} aria-hidden="true" />
                     <span>{layoutEditMode ? '退出界面编辑' : '编辑界面'}</span>
                   </button>
+                  <button
+                    type="button"
+                    className="menu-item"
+                    disabled={busy || conflict}
+                    onClick={() => {
+                      closeMenu(true);
+                      setDialog({ type: 'background' });
+                    }}
+                  >
+                    <ImageIcon size={16} aria-hidden="true" />
+                    <span>背景设置</span>
+                    {bgMode === 'color' && effectiveBgColor ? (
+                      <span
+                        className="menu-bg-swatch"
+                        style={{ '--swatch-color': effectiveBgColor } as CSSProperties}
+                        aria-hidden="true"
+                      />
+                    ) : bgMode === 'image' ? (
+                      <span className="menu-meta">{bgTotalSelected > 1 ? `${bgTotalSelected} 张随机` : '图片'}</span>
+                    ) : null}
+                  </button>
+                  {bgMode === 'image' && bgTotalSelected > 1 ? (
+                    <button
+                      type="button"
+                      className="menu-item"
+                      onClick={() => {
+                        closeMenu(true);
+                        void fetchRandomBackground(activeBgImage?.id);
+                      }}
+                    >
+                      <Shuffle size={16} aria-hidden="true" />
+                      <span>换一张背景</span>
+                    </button>
+                  ) : null}
                   {!IS_EXTENSION && extensionAvailable ? (
                     <button
                       type="button"
@@ -1827,11 +2054,35 @@ function Workspace({
           save={settings => save({ ...current.current, settings }, true)}
         />
       ) : null}
+      {dialog?.type === 'background' ? (
+        <BackgroundDialog
+          settings={library.settings}
+          activeImageId={activeBgImage?.id}
+          close={() => setDialog(undefined)}
+          saveSettings={nextSettings => {
+            if (nextSettings.background?.mode === 'image' && bgMode !== 'image') {
+              skipNextAutoRandomRef.current = true;
+            }
+            return save({ ...current.current, settings: nextSettings }, true).then(res => {
+              if (!res.ok) skipNextAutoRandomRef.current = false;
+              return res;
+            });
+          }}
+          onSaved={handleBackgroundSaved}
+          onDeletedActive={deletedId => {
+            if (bgMode === 'image') {
+              void fetchRandomBackground(deletedId);
+            }
+          }}
+          signedOut={signedOut}
+        />
+      ) : null}
       {dialog?.type === 'account' ? (
         <AccountDialog user={user} close={() => setDialog(undefined)} signedOut={signedOut} />
       ) : null}
       {dialog?.type === 'extension' ? <ExtensionDialog close={() => setDialog(undefined)} /> : null}
-    </div>
+      </div>
+    </>
   );
 }
 

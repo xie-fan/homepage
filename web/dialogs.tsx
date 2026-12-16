@@ -33,7 +33,17 @@ function isOutsideDialog(event: { clientX: number; clientY: number }, dialog: HT
   return event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
 }
 
-export function Modal({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
+export function Modal({
+  title,
+  children,
+  close,
+  className,
+}: {
+  title: string;
+  children: ReactNode;
+  close: () => void;
+  className?: string;
+}) {
   const ref = useRef<HTMLDialogElement>(null);
   const pressedOutside = useRef(false);
   const titleId = useId();
@@ -49,6 +59,7 @@ export function Modal({ title, children, close }: { title: string; children: Rea
   return (
     <dialog
       ref={ref}
+      className={className}
       aria-labelledby={titleId}
       {...({ closedby: 'any' } as Record<string, string>)}
       onCancel={event => {

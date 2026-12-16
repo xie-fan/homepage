@@ -3,8 +3,15 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -637,5 +644,306 @@ func TestExtensionOriginCORSAndBearerAuth(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(files["config.json"]), &cfg); err != nil || cfg.DefaultServerURL != "https://bookmarks.example.com" {
 		t.Fatalf("dynamic config.json mismatch: %q (%v)", files["config.json"], err)
+	}
+}
+
+func makeTestPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.Set(x, y, color.RGBA{R: 40, G: 95, B: 222, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestAnimatedGIF(t *testing.T, w, h int) []byte {
+	t.Helper()
+	pal := color.Palette{color.Black, color.White, color.RGBA{R: 255, A: 255}}
+	frame1 := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+	frame2 := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+	frame2.SetColorIndex(0, 0, 2)
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, &gif.GIF{
+		Image: []*image.Paletted{frame1, frame2},
+		Delay: []int{10, 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestWebPVP8X(w, h int) []byte {
+	buf := make([]byte, 30)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(buf)-8))
+	copy(buf[8:12], "WEBP")
+	copy(buf[12:16], "VP8X")
+	binary.LittleEndian.PutUint32(buf[16:20], 10)
+	wm1 := w - 1
+	hm1 := h - 1
+	buf[24] = byte(wm1)
+	buf[25] = byte(wm1 >> 8)
+	buf[26] = byte(wm1 >> 16)
+	buf[27] = byte(hm1)
+	buf[28] = byte(hm1 >> 8)
+	buf[29] = byte(hm1 >> 16)
+	return buf
+}
+
+func TestBackgroundSettingsUploadRandomCropAndIsolation(t *testing.T) {
+	// Validate BackgroundSettings rules.
+	lib := initialLibrary()
+	lib.Settings.Background = &BackgroundSettings{Mode: "color", Color: "#1e293b"}
+	if err := validateLibrary(lib); err != nil {
+		t.Fatalf("valid color background rejected: %v", err)
+	}
+	lib.Settings.Background = &BackgroundSettings{Mode: "color", Color: ""}
+	if err := validateLibrary(lib); err == nil {
+		t.Fatal("color mode without color accepted")
+	}
+	lib.Settings.Background = &BackgroundSettings{Mode: "color", Color: "red"}
+	if err := validateLibrary(lib); err == nil {
+		t.Fatal("non-hex color accepted")
+	}
+	lib.Settings.Background = &BackgroundSettings{Mode: "image", Color: "#0f172a", Fit: "contain", Scrim: 25}
+	if err := validateLibrary(lib); err != nil {
+		t.Fatalf("valid image background rejected: %v", err)
+	}
+	lib.Settings.Background = &BackgroundSettings{Mode: "image", Fit: "stretch"}
+	if err := validateLibrary(lib); err == nil {
+		t.Fatal("invalid fit accepted")
+	}
+	lib.Settings.Background = &BackgroundSettings{Mode: "image", Scrim: 95}
+	if err := validateLibrary(lib); err == nil {
+		t.Fatal("excessive scrim accepted")
+	}
+	// Verify WebP VP8X dimension parser edge case where (w-1)&0xff == 0xff (w = 256).
+	if mime, ext, w, h, err := inspectBackgroundImage(makeTestWebPVP8X(256, 512)); err != nil || mime != "image/webp" || ext != ".webp" || w != 256 || h != 512 {
+		t.Fatalf("webp vp8x inspect mismatch: %q %q %dx%d err=%v", mime, ext, w, h, err)
+	}
+
+	tmpDir := t.TempDir()
+	db, err := openDB(filepath.Join(tmpDir, "bg.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dummy, _ := bcrypt.GenerateFromPassword([]byte("dummy-password"), bcrypt.MinCost)
+	a := &App{
+		db:            db,
+		dataDir:       tmpDir,
+		origin:        "http://localhost",
+		attempts:      map[string]attempt{},
+		dummyHash:     dummy,
+		metadataSlots: make(chan struct{}, 4),
+	}
+	if err = a.createUser("alice", "alice-password-123", true); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.createUser("bob", "bob-password-456", false); err != nil {
+		t.Fatal(err)
+	}
+	handler := a.routes()
+
+	jsonReq := func(method, target string, body any, cookie *http.Cookie, origin string) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, "http://localhost"+target, rdr)
+		if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	login := func(user, pass string) *http.Cookie {
+		rec := jsonReq(http.MethodPost, "/api/login", map[string]string{"username": user, "password": pass}, nil, "http://localhost")
+		if rec.Code != 200 {
+			t.Fatalf("login %s failed: %d %s", user, rec.Code, rec.Body.String())
+		}
+		return rec.Result().Cookies()[0]
+	}
+	alice := login("alice", "alice-password-123")
+	bob := login("bob", "bob-password-456")
+
+	upload := func(files map[string][]byte, cookie *http.Cookie, origin string) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		for name, content := range files {
+			part, err := mw.CreateFormFile("files", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := part.Write(content); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/api/backgrounds", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	pngBytes := makeTestPNG(t, 160, 90)
+	jpgBytes := makeTestJPEG(t, 90, 160)
+	gifBytes := makeTestAnimatedGIF(t, 64, 64)
+	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
+
+	// Cross-origin upload rejected.
+	if rec := upload(map[string][]byte{"a.png": pngBytes}, alice, "https://evil.example"); rec.Code != 403 {
+		t.Fatalf("expected 403 for cross-origin upload, got %d", rec.Code)
+	}
+	// SVG-only upload rejected.
+	if rec := upload(map[string][]byte{"xss.svg": svgBytes}, alice, "http://localhost"); rec.Code != 400 {
+		t.Fatalf("expected 400 for SVG upload, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Mixed multi-file upload accepts PNG + JPG + animated GIF and rejects SVG in rejected list.
+	upRec := upload(map[string][]byte{
+		"wide.png":     pngBytes,
+		"portrait.jpg": jpgBytes,
+		"loop.gif":     gifBytes,
+		"bad.svg":      svgBytes,
+	}, alice, "http://localhost")
+	if upRec.Code != 201 {
+		t.Fatalf("expected 201 for valid multi upload, got %d %s", upRec.Code, upRec.Body.String())
+	}
+	var upResp struct {
+		Items    []BackgroundImage    `json:"items"`
+		Rejected []BackgroundRejected `json:"rejected"`
+	}
+	if err := json.Unmarshal(upRec.Body.Bytes(), &upResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(upResp.Items) != 3 || len(upResp.Rejected) != 1 {
+		t.Fatalf("expected 3 uploaded and 1 rejected, got %d / %d", len(upResp.Items), len(upResp.Rejected))
+	}
+
+	var gifItem, pngItem BackgroundImage
+	for _, it := range upResp.Items {
+		if it.MimeType == "image/gif" {
+			gifItem = it
+		}
+		if it.MimeType == "image/png" {
+			pngItem = it
+		}
+	}
+	if gifItem.ID == "" || gifItem.Width != 64 || gifItem.Height != 64 || !gifItem.Selected {
+		t.Fatalf("gif metadata mismatch: %+v", gifItem)
+	}
+	if pngItem.ID == "" || pngItem.Width != 160 || pngItem.Height != 90 {
+		t.Fatalf("png metadata mismatch: %+v", pngItem)
+	}
+
+	// Served GIF bytes must match original animated GIF byte-for-byte with private immutable cache.
+	fileRec := jsonReq(http.MethodGet, gifItem.URL, nil, alice, "")
+	if fileRec.Code != 200 || fileRec.Header().Get("Content-Type") != "image/gif" || !strings.Contains(fileRec.Header().Get("Cache-Control"), "private") {
+		t.Fatalf("gif file response mismatch: %d %+v", fileRec.Code, fileRec.Header())
+	}
+	if !bytes.Equal(fileRec.Body.Bytes(), gifBytes) {
+		t.Fatal("animated GIF bytes were altered on serve")
+	}
+
+	// User isolation: Bob cannot access Alice's file, list, or delete it.
+	if rec := jsonReq(http.MethodGet, gifItem.URL, nil, bob, ""); rec.Code != 404 {
+		t.Fatalf("cross-user file read allowed: %d", rec.Code)
+	}
+	if rec := jsonReq(http.MethodDelete, "/api/backgrounds/"+gifItem.ID, nil, bob, "http://localhost"); rec.Code != 404 {
+		t.Fatalf("cross-user delete allowed: %d", rec.Code)
+	}
+	bobRand := jsonReq(http.MethodGet, "/api/backgrounds/random", nil, bob, "")
+	if bobRand.Code != 200 || !strings.Contains(bobRand.Body.String(), `"item":null`) {
+		t.Fatalf("bob should have no random background: %d %s", bobRand.Code, bobRand.Body.String())
+	}
+
+	// Update preferences: deselect one item, customize crop/fit on pngItem.
+	prefs := make([]BackgroundPrefUpdate, 0, len(upResp.Items))
+	for _, it := range upResp.Items {
+		switch it.ID {
+		case pngItem.ID:
+			prefs = append(prefs, BackgroundPrefUpdate{ID: it.ID, Selected: true, Fit: "cover", PosX: 25, PosY: 75, Zoom: 1.5})
+		case gifItem.ID:
+			prefs = append(prefs, BackgroundPrefUpdate{ID: it.ID, Selected: true, Fit: "contain", PosX: 50, PosY: 50, Zoom: 1.0})
+		default:
+			prefs = append(prefs, BackgroundPrefUpdate{ID: it.ID, Selected: false, Fit: "", PosX: 50, PosY: 50, Zoom: 1.0})
+		}
+	}
+	prefRec := jsonReq(http.MethodPut, "/api/backgrounds/preferences", map[string]any{"items": prefs}, alice, "http://localhost")
+	if prefRec.Code != 200 {
+		t.Fatalf("preferences update failed: %d %s", prefRec.Code, prefRec.Body.String())
+	}
+	// Invalid zoom rejected.
+	badPref := jsonReq(http.MethodPut, "/api/backgrounds/preferences", map[string]any{
+		"items": []BackgroundPrefUpdate{{ID: pngItem.ID, Selected: true, Fit: "cover", PosX: 50, PosY: 50, Zoom: 9.0}},
+	}, alice, "http://localhost")
+	if badPref.Code != 400 {
+		t.Fatalf("out-of-range zoom accepted: %d", badPref.Code)
+	}
+
+	// Random endpoint returns only selected images, respects exclude, and sets no-store.
+	for range 12 {
+		rRec := jsonReq(http.MethodGet, "/api/backgrounds/random?exclude="+gifItem.ID, nil, alice, "")
+		if rRec.Code != 200 || rRec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("random endpoint failed: %d %+v", rRec.Code, rRec.Header())
+		}
+		var rResp struct {
+			Item          *BackgroundImage `json:"item"`
+			TotalSelected int              `json:"totalSelected"`
+		}
+		if err := json.Unmarshal(rRec.Body.Bytes(), &rResp); err != nil {
+			t.Fatal(err)
+		}
+		if rResp.TotalSelected != 2 || rResp.Item == nil || rResp.Item.ID != pngItem.ID || rResp.Item.PosX != 25 || rResp.Item.Zoom != 1.5 {
+			t.Fatalf("unexpected random result with exclude: %+v", rResp)
+		}
+	}
+
+	// Delete pngItem removes DB row and disk file.
+	delRec := jsonReq(http.MethodDelete, "/api/backgrounds/"+pngItem.ID, nil, alice, "http://localhost")
+	if delRec.Code != 200 {
+		t.Fatalf("delete failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	if rec := jsonReq(http.MethodGet, pngItem.URL, nil, alice, ""); rec.Code != 404 {
+		t.Fatalf("deleted file still served: %d", rec.Code)
+	}
+	entries, err := os.ReadDir(filepath.Join(tmpDir, "backgrounds", "1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 files left on disk after delete, got %d", len(entries))
 	}
 }
